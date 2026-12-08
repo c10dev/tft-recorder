@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import RecorderCore
 
@@ -15,14 +16,21 @@ let usageText = """
 사용법: tft-recorder <명령> [옵션]
 
 명령:
-  watch              로그와 스냅샷을 추적해 판마다 DB에 저장한다
+  watch [--no-screen] [--keep-frames]
+                     로그와 스냅샷을 추적해 판마다 DB에 저장한다. TFT 창의 화면도 저장하고 판이 끝나면 판독한다
   import [파일...]    로그 파일을 읽어 저장한다 (인자가 없으면 TFT-backup-*.log 전체)
+  analyze [<id|last>] [--keep-frames]
+                     저장된 화면을 판독한다 (인자가 없으면 판독이 필요한 판 전체와 60분이 지난 판의 화면 정리)
+  augment <id|last> <2-1|3-2|4-2> <이름>
+                     고른 증강을 직접 정한다
   list               저장된 판 목록을 최근 순으로 보여 준다
   show <id|last>     끝난 판을 라운드별로 보여 준다
 
 공통 옵션:
   --data-dir <경로>   데이터 폴더 (기본: ~/Library/Application Support/TFTRecorder)
   --log-dir <경로>    로그 폴더 (기본: ~/Library/Logs/TFT)
+  --no-screen        (watch) 화면 저장과 판독을 끈다
+  --keep-frames      (watch, analyze) 그 판의 화면을 지우지 않고 보관 표시를 남긴다
 """
 
 // MARK: - Options
@@ -31,6 +39,8 @@ struct Options {
     var dataDir: URL
     var logDir: URL
     var positional: [String] = []
+    var noScreen = false
+    var keepFrames = false
 }
 
 func expand(_ path: String) -> URL {
@@ -59,6 +69,10 @@ func parseOptions(_ args: [String]) -> Options? {
         } else if let v = value(for: "--log-dir") {
             guard let v, !v.isEmpty else { return nil }
             options.logDir = expand(v)
+        } else if arg == "--no-screen" {
+            options.noScreen = true
+        } else if arg == "--keep-frames" {
+            options.keepFrames = true
         } else if arg.hasPrefix("-") && arg != "-" {
             return nil
         } else {
@@ -111,11 +125,14 @@ func openExistingStore(_ o: Options) throws -> Store? {
 
 // MARK: - watch
 
-final class StopFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    func set() { lock.lock(); value = true; lock.unlock() }
-    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+/// Lines that other threads print. One lock keeps the lines whole.
+let outputLock = NSLock()
+
+func say(_ text: String) {
+    outputLock.lock()
+    print(text)
+    fflush(stdout)
+    outputLock.unlock()
 }
 
 func noticeText(_ notice: TrackerNotice) -> String {
@@ -123,6 +140,20 @@ func noticeText(_ notice: TrackerNotice) -> String {
     case .matchStarted(let id): return "판 시작: \(id)"
     case .matchEnded(let id, let reason): return "판 끝: \(id) (\(reason == "left" ? "끝남" : "기록 끊김"))"
     case .snapshotSaved(let id): return "스냅샷 저장: 판 \(id)"
+    }
+}
+
+/// Matches that ended since the last look. The tracker reports an end before its transaction
+/// commits, so the main loop takes them after the commit.
+final class EndedMatches: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [(id: String, reason: String)] = []
+    func add(_ id: String, _ reason: String) { lock.lock(); items.append((id, reason)); lock.unlock() }
+    func drain() -> [(id: String, reason: String)] {
+        lock.lock(); defer { lock.unlock() }
+        let out = items
+        items = []
+        return out
     }
 }
 
@@ -141,6 +172,8 @@ func runWatch(_ o: Options) -> Int32 {
         return 1
     }
     defer { close(lockFd) }
+    // With the lock held, no other watch writes here: partial screenshots of a stopped capture go.
+    CaptureRules.removeStaleParts(dataDir: o.dataDir)
 
     let store: Store
     do { store = try Store(dataDir: o.dataDir) } catch {
@@ -159,10 +192,11 @@ func runWatch(_ o: Options) -> Int32 {
     }
     defer { sources.forEach { $0.cancel() } }
 
+    let ended = EndedMatches()
     let tracker = MatchTracker(store: store)
     tracker.onNotice = { notice in
-        out(noticeText(notice))
-        fflush(stdout)
+        say(noticeText(notice))
+        if case .matchEnded(let id, let reason) = notice { ended.add(id, reason) }
     }
     let logPath = o.logDir.appendingPathComponent("TFT.log").path
     let tailer = LogTailer(
@@ -175,9 +209,13 @@ func runWatch(_ o: Options) -> Int32 {
 
     let past = LogImporter.importBackups(in: o.logDir, into: store)
     for failure in past.failures { err("경고: 지난 로그를 읽지 못했습니다. \(failure)") }
-    out("지난 로그 확인: \(past.matches.count)판")
-    out("추적을 시작합니다. 끝내려면 Ctrl-C를 누르세요.")
-    fflush(stdout)
+    say("지난 로그 확인: \(past.matches.count)판")
+    say("추적을 시작합니다. 끝내려면 Ctrl-C를 누르세요.")
+
+    var worker: AnalysisWorker?
+    var capturer: CaptureRunner?
+    var startedMidMatch: String?
+    var firstPoll = true
     while !stop.isSet {
         do {
             try store.batch {
@@ -188,14 +226,55 @@ func runWatch(_ o: Options) -> Int32 {
             }
         } catch {
             err("오류: \(error)")
+            stop.set()
+            capturer?.stopAndWait(timeout: 2)
+            worker?.join(timeout: 30)
             store.closeDatabase()
             return 1
+        }
+        let finishedMatches = ended.drain()
+        if firstPoll {
+            // The first poll rereads the whole log. Its matches are old: no capture, no reading.
+            firstPoll = false
+            startedMidMatch = tracker.live.value.matchId
+            if !o.noScreen {
+                // The window server connection must exist before the first capture.
+                MainActor.assumeIsolated { _ = NSApplication.shared }
+                let w = AnalysisWorker(
+                    dataDir: o.dataDir, live: tracker.live, stop: stop, keepFrames: o.keepFrames, say: { say($0) })
+                w.start()
+                worker = w
+                if ScreenPermission.ensure() {
+                    let capture = WindowCapture(dataDir: o.dataDir, keepFrames: o.keepFrames)
+                    let runner = CaptureRunner(
+                        dataDir: o.dataDir, live: tracker.live,
+                        capture: { id, at in capture.capture(matchId: id, requestedAt: at) },
+                        notify: { say($0) })
+                    runner.start()
+                    capturer = runner
+                } else {
+                    say(ScreenPermission.guidance)
+                }
+            }
+        } else {
+            for item in finishedMatches {
+                if let summary = try? store.match(id: item.id), item.reason == "left",
+                   let warning = HealthCheck.warning(for: summary, startedMidMatch: startedMidMatch == item.id)
+                {
+                    say(warning)
+                }
+                // A match with a cut log is not viewable for 60 minutes. `analyze` reads it later.
+                if item.reason == "left" { worker?.enqueue(item.id) }
+            }
         }
         for _ in 0..<5 where !stop.isSet { Thread.sleep(forTimeInterval: 0.1) }
     }
     tailer.stop()
+    // A capture in progress gets up to two seconds to finish its file.
+    capturer?.stopAndWait(timeout: 2)
+    worker?.join(timeout: 30)
     store.closeDatabase()
-    out("추적을 끝냅니다.")
+    say("추적을 끝냅니다.")
     return 0
 }
 
@@ -231,6 +310,18 @@ func runImport(_ o: Options) -> Int32 {
 
 // MARK: - list
 
+/// Column `화면` of `list`.
+func screenLabel(_ id: String, state: String?, dataDir: URL) -> String {
+    switch state {
+    case "done": return "판독됨"
+    case "unsupported": return "지원 안 함"
+    case "no_hud": return "HUD 못 찾음"
+    default:
+        let dir = CaptureRules.framesDirectory(dataDir: dataDir, matchId: id)
+        return ScreenAnalyzer.listFrames(in: dir).isEmpty ? "-" : "대기"
+    }
+}
+
 func runList(_ o: Options) -> Int32 {
     do {
         guard let store = try openExistingStore(o) else {
@@ -242,15 +333,17 @@ func runList(_ o: Options) -> Int32 {
             out("저장된 판이 없습니다.")
             return 0
         }
+        let screenStates = try store.screenStates()
         out([
             pad("id", 14), pad("시작(현지)", 18), pad("길이", 12), pad("큐", 14),
-            pad("라운드", 8), pad("구매", 6), pad("보드/전투", 10), "상태",
+            pad("라운드", 8), pad("구매", 6), pad("보드/전투", 10), pad("상태", 10), "화면",
         ].joined(separator: " "))
         for m in matches {
             out([
                 pad(m.id, 14), pad(localTime(m.startedAt), 18), pad(duration(m), 12),
                 pad(m.queueType ?? "-", 14), pad(String(m.roundCount), 8), pad(String(m.purchaseCount), 6),
-                pad("\(m.coveredPlanningCount)/\(m.planningCount)", 10), m.statusLabel,
+                pad("\(m.coveredPlanningCount)/\(m.planningCount)", 10), pad(m.statusLabel, 10),
+                screenLabel(m.id, state: screenStates[m.id], dataDir: o.dataDir),
             ].joined(separator: " "))
         }
         store.closeDatabase()
@@ -271,7 +364,7 @@ func boardText(_ board: [BoardPiece]) -> String {
     }.joined(separator: ", ")
 }
 
-func printRound(_ r: RoundReport, title: String) {
+func printRound(_ r: RoundReport, title: String, matchId: String = "") {
     out("")
     out(title)
     if !r.purchases.isEmpty {
@@ -292,6 +385,24 @@ func printRound(_ r: RoundReport, title: String) {
         out("  내 체력: ? -> \(after)")
     }
     if let board = r.board { out("  전투 보드: " + (board.isEmpty ? "(비어 있음)" : boardText(board))) }
+    if let screen = r.screen { printScreen(screen, matchId: matchId) }
+}
+
+func printScreen(_ screen: RoundScreen, matchId: String) {
+    if let a = screen.goldStart, let b = screen.goldEnd { out("  골드: \(a) -> \(b)") }
+    if let a = screen.levelStart, let b = screen.levelEnd { out("  레벨: " + (a == b ? "\(b)" : "\(a) -> \(b)")) }
+    if screen.newShops > 0 { out("  새로 본 상점: \(screen.newShops)번") }
+    if !screen.offers.isEmpty {
+        out("  증강 선택지: " + screen.offers.map { $0.joined(separator: " / ") }.joined(separator: " -> "))
+    }
+    if let no = screen.pickNo, let pick = screen.pick {
+        switch pick.source {
+        case "auto": out("  고른 증강: \(pick.name ?? "-") (자동)")
+        case "manual": out("  고른 증강: \(pick.name ?? "-")")
+        default:
+            out("  고른 증강: 확인 필요: tft-recorder augment \(matchId) \(AugmentRounds.names[no - 1]) <이름>")
+        }
+    }
 }
 
 func runShow(_ o: Options, argument: String) -> Int32 {
@@ -339,12 +450,175 @@ func runShow(_ o: Options, argument: String) -> Int32 {
         } else if mePUUID != nil && s.snapshotCount == 0 {
             out("이 판에는 보드 사본이 없습니다.")
         }
-        if let loose = report.loose { printRound(loose, title: "[라운드 없음]") }
+        if let analysis = report.screenAnalysis {
+            switch analysis.state {
+            case "done": if !analysis.verified { out("이 창 크기는 정확도를 재지 않았습니다") }
+            case "unsupported": out("화면 판독: 지원하지 않는 창 크기라 판독하지 않았습니다.")
+            default: out("화면 판독: 화면에서 HUD를 찾지 못했습니다.")
+            }
+        }
+        for pick in report.unplacedPicks where pick.source == "manual" {
+            out("고른 증강(직접 정함): \(AugmentRounds.names[pick.pickNo - 1]) \(pick.name ?? "-")")
+        }
+        if let loose = report.loose { printRound(loose, title: "[라운드 없음]", matchId: s.id) }
         for r in report.rounds {
             let kind = r.kind.map { $0.rawValue } ?? "미확정"
-            printRound(r, title: "[라운드 \(r.label)] (\(kind))")
+            printRound(r, title: "[라운드 \(r.label)] (\(kind))", matchId: s.id)
         }
         return 0
+    } catch {
+        err("\(error)")
+        return 1
+    }
+}
+
+// MARK: - analyze
+
+/// A reason to refuse `analyze`, or nil. Only the executable name of TFT is read, never arguments.
+func runningMatchReason(_ store: Store, dataDir: URL) -> String? {
+    let fd = open(dataDir.appendingPathComponent("watch.lock").path, O_RDWR | O_CREAT, 0o600)
+    var watchRuns = false
+    if fd >= 0 {
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 { watchRuns = true }
+        close(fd)
+    }
+    return AnalyzeGate.refusal(
+        watchLockHeld: watchRuns,
+        tftRunning: ProcessCheck.isRunning(executableName: AnalyzeGate.tftExecutable),
+        hasOpenRow: ((try? store.listMatches()) ?? []).contains { $0.startedAt != nil && $0.endedAt == nil }
+    )?.message
+}
+
+/// Tells `analyze` to stop when a match starts while it works. Looks every 5 seconds.
+final class MatchWatchdog: @unchecked Sendable {
+    private let dataDir: URL
+    private let lock = NSLock()
+    private var store: Store?
+    private var checkedAt = Date.distantPast
+    private var tripped = false
+
+    init(dataDir: URL) { self.dataDir = dataDir }
+
+    var shouldStop: Bool {
+        lock.lock(); defer { lock.unlock() }
+        if tripped { return true }
+        if Date().timeIntervalSince(checkedAt) < 5 { return false }
+        checkedAt = Date()
+        if store == nil { store = try? Store(dataDir: dataDir) }
+        if let store, runningMatchReason(store, dataDir: dataDir) != nil { tripped = true }
+        return tripped
+    }
+}
+
+func runAnalyze(_ o: Options) -> Int32 {
+    guard o.positional.count <= 1 else { err(usageText); return 2 }
+    do {
+        guard FileManager.default.fileExists(atPath: Store.dbPath(in: o.dataDir)) else {
+            err("저장된 판이 없습니다.")
+            return 1
+        }
+        let store = try Store(dataDir: o.dataDir, durable: true)
+        defer { store.closeDatabase() }
+        if let reason = runningMatchReason(store, dataDir: o.dataDir) {
+            err(reason)
+            return 1
+        }
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let analyzer = ScreenAnalyzer(
+            store: store, reader: HUDReader(), options: AnalyzerOptions(keepFrames: o.keepFrames))
+        var targets: [String] = []
+        let explicit = o.positional.first
+        if let argument = explicit {
+            switch try store.resolveShow(argument, now: now) {
+            case .ok(let id): targets = [id]
+            case .notFound:
+                err("판을 찾을 수 없습니다: \(argument)")
+                return 1
+            case .notFinished:
+                err("진행 중인 판은 판독할 수 없습니다: \(argument)")
+                return 1
+            case .waitingForReconnect:
+                err("기록이 끊긴 판은 마지막 이벤트에서 60분이 지나야 판독할 수 있습니다: \(argument)")
+                return 1
+            case .noneViewable:
+                err("볼 수 있는 판이 없습니다")
+                return 1
+            }
+        } else {
+            for m in try store.listMatches().reversed() where analyzer.needsAnalysis(matchId: m.id) {
+                if case .ok = try store.resolveShow(m.id, now: now) {
+                    targets.append(m.id)
+                } else {
+                    out("건너뜀 (아직 볼 수 없는 판): \(m.id)")
+                }
+            }
+        }
+        let watchdog = MatchWatchdog(dataDir: o.dataDir)
+        var status: Int32 = 0
+        for id in targets {
+            out("화면 판독 중: \(id)")
+            fflush(stdout)
+            let started = Date()
+            let outcome = analyzer.analyze(matchId: id) { watchdog.shouldStop }
+            for line in AnalysisWorker.describe(id, outcome) { out(line) }
+            out(String(format: "걸린 시간: %.1f초", Date().timeIntervalSince(started)))
+            switch outcome {
+            case .analyzed: break
+            case .alreadyCleaned:
+                status = 1
+                if explicit != nil { err("이미 화면을 정리한 판입니다") }
+            case .noFrames, .locked, .refused, .cancelled, .failed: status = 1
+            }
+        }
+        if explicit == nil {
+            if targets.isEmpty { out("판독할 화면이 없습니다.") }
+            // Overdue cleanups, with the same checks as `watch`.
+            if !o.keepFrames {
+                for id in try store.cleanupPending() {
+                    if case .cleaned(let deleted, let kept) = analyzer.cleanup(
+                        matchId: id, isMatchRunning: { watchdog.shouldStop }), deleted > 0
+                    {
+                        out("화면 정리: \(id) (지운 화면 \(deleted)장, 남긴 화면 \(kept)장)")
+                    }
+                }
+            }
+        }
+        return status
+    } catch {
+        err("\(error)")
+        return 1
+    }
+}
+
+// MARK: - augment
+
+func runAugment(_ o: Options) -> Int32 {
+    guard o.positional.count >= 3, let pickNo = AugmentRounds.pickNo(roundName: o.positional[1]) else {
+        err(usageText)
+        return 2
+    }
+    let name = o.positional.dropFirst(2).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+    guard !name.isEmpty else { err(usageText); return 2 }
+    do {
+        guard let store = try openExistingStore(o) else {
+            err("저장된 판이 없습니다.")
+            return 1
+        }
+        defer { store.closeDatabase() }
+        let argument = o.positional[0]
+        switch try store.resolveShow(argument, now: Int64(Date().timeIntervalSince1970 * 1000)) {
+        case .ok(let id):
+            try store.setManualPick(matchId: id, pickNo: pickNo, name: name)
+            out("고른 증강을 저장했습니다: 판 \(id) 라운드 \(o.positional[1]) \(name)")
+            return 0
+        case .notFound:
+            err("판을 찾을 수 없습니다: \(argument)")
+        case .notFinished, .waitingForReconnect:
+            err("경기가 끝난 뒤 정할 수 있습니다")
+        case .noneViewable:
+            err("볼 수 있는 판이 없습니다")
+        }
+        return 1
     } catch {
         err("\(error)")
         return 1
@@ -366,12 +640,22 @@ func mainEntry(_ arguments: [String]) -> Int32 {
         err(usageText)
         return 2
     }
+    if !["watch", "analyze"].contains(command), options.noScreen || options.keepFrames {
+        err(usageText)
+        return 2
+    }
     switch command {
     case "watch":
         guard options.positional.isEmpty else { err(usageText); return 2 }
         return runWatch(options)
     case "import":
         return runImport(options)
+    case "analyze":
+        guard !options.noScreen else { err(usageText); return 2 }
+        return runAnalyze(options)
+    case "augment":
+        guard !options.noScreen, !options.keepFrames else { err(usageText); return 2 }
+        return runAugment(options)
     case "list":
         guard options.positional.isEmpty else { err(usageText); return 2 }
         return runList(options)

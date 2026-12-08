@@ -12,8 +12,10 @@ private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self
 enum SQLValue {
     case int(Int64)
     case text(String)
+    case real(Double)
     case null
 
+    static func realText(_ value: Double?) -> SQLValue { value.map { .real($0) } ?? .null }
     static func opt(_ value: Int64?) -> SQLValue { value.map { .int($0) } ?? .null }
     static func opt(_ value: String?) -> SQLValue { value.map { .text($0) } ?? .null }
 }
@@ -71,6 +73,21 @@ public enum MeResult: Equatable, Sendable {
     case unknown(String)
 }
 
+/// What the screenshots showed in one round.
+public struct RoundScreen: Sendable {
+    public var goldStart: Int?
+    public var goldEnd: Int?
+    public var levelStart: Int?
+    public var levelEnd: Int?
+    /// Shops that showed a card which the previous shop did not have.
+    public var newShops: Int = 0
+    /// Offered names in the order they were seen. Only in augment rounds.
+    public var offers: [[String]] = []
+    public var pick: PickRow?
+    /// The pick number of an augment round, or nil.
+    public var pickNo: Int?
+}
+
 public struct RoundReport: Sendable {
     public var ordinal: Int
     public var label: String
@@ -84,6 +101,8 @@ public struct RoundReport: Sendable {
     public var board: [BoardPiece]?
     /// My health after the combat. nil if unknown.
     public var healthAfter: Int?
+    /// nil without screen readings.
+    public var screen: RoundScreen?
 }
 
 public struct MatchReport: Sendable {
@@ -93,6 +112,111 @@ public struct MatchReport: Sendable {
     /// Events of a match without any phase event.
     public var loose: RoundReport?
     public var meNote: String?
+    /// The result of the screen analysis, if there is one.
+    public var screenAnalysis: ScreenAnalysisRow?
+    /// Picks set by hand in a match whose round names are not valid. They have no round to sit in.
+    public var unplacedPicks: [PickRow] = []
+}
+
+// MARK: - Screen analysis rows
+
+public struct ScreenAnalysisRow: Equatable, Sendable {
+    public var matchId: String
+    public var analyzedAt: Int64
+    public var readerVersion: Int
+    /// `done`, `unsupported` or `no_hud`.
+    public var state: String
+    public var frames: Int
+    public var hudFrames: Int
+    public var stageMismatch: Int
+    public var verified: Bool
+    /// `ended_at` of the match when it was analyzed.
+    public var matchEndedAt: Int64
+    /// Time of the newest screenshot that the analysis saw.
+    public var lastFrameAt: Int64
+    /// When the cleanup began. nil before.
+    public var cleanedAt: Int64?
+    public var namesValid: Bool
+
+    public init(
+        matchId: String, analyzedAt: Int64, readerVersion: Int, state: String, frames: Int, hudFrames: Int,
+        stageMismatch: Int, verified: Bool, matchEndedAt: Int64 = 0, lastFrameAt: Int64 = 0, cleanedAt: Int64? = nil,
+        namesValid: Bool = true
+    ) {
+        self.matchEndedAt = matchEndedAt
+        self.lastFrameAt = lastFrameAt
+        self.cleanedAt = cleanedAt
+        self.namesValid = namesValid
+        self.matchId = matchId
+        self.analyzedAt = analyzedAt
+        self.readerVersion = readerVersion
+        self.state = state
+        self.frames = frames
+        self.hudFrames = hudFrames
+        self.stageMismatch = stageMismatch
+        self.verified = verified
+    }
+}
+
+public struct ReadingRow: Equatable, Sendable {
+    public var at: Int64
+    /// `gold`, `level`, `xp` or `shop`.
+    public var kind: String
+    public var value: String
+    public init(at: Int64, kind: String, value: String) {
+        self.at = at
+        self.kind = kind
+        self.value = value
+    }
+}
+
+public struct OfferRow: Equatable, Sendable {
+    public var pickNo: Int
+    public var at: Int64
+    public var slot: Int
+    public var name: String
+    public init(pickNo: Int, at: Int64, slot: Int, name: String) {
+        self.pickNo = pickNo
+        self.at = at
+        self.slot = slot
+        self.name = name
+    }
+}
+
+public struct PickRow: Equatable, Sendable {
+    public var pickNo: Int
+    public var name: String?
+    /// `auto`, `manual` or `unknown`.
+    public var source: String
+    public var score: Double?
+    public init(pickNo: Int, name: String?, source: String, score: Double?) {
+        self.pickNo = pickNo
+        self.name = name
+        self.source = source
+        self.score = score
+    }
+}
+
+public struct KeyFrameRow: Hashable, Sendable {
+    public var at: Int64
+    public var reason: String
+    public init(at: Int64, reason: String) {
+        self.at = at
+        self.reason = reason
+    }
+}
+
+/// A whole analysis result, written in one transaction.
+public struct ScreenResult: Sendable {
+    public var analysis: ScreenAnalysisRow
+    public var readings: [ReadingRow] = []
+    public var offers: [OfferRow] = []
+    public var picks: [PickRow] = []
+    public var keyFrames: [KeyFrameRow] = []
+
+    public init(analysis: ScreenAnalysisRow) {
+        self.analysis = analysis
+    }
 }
 
 // MARK: - Store
@@ -100,9 +224,11 @@ public struct MatchReport: Sendable {
 /// SQLite wrapper. Not thread-safe: use one instance from one thread.
 public final class Store {
     public static let dbFileName = "recorder.sqlite"
-    public static let schemaVersion: Int32 = 1
+    public static let schemaVersion: Int32 = 2
+    public static let backupFileName = "recorder.v1.backup.sqlite"
     public static let reconnectWaitMs: Int64 = 60 * 60 * 1000
 
+    public let dataDir: URL
     private var db: OpaquePointer?
     private var statements: [String: OpaquePointer] = [:]
     private var inBatch = false
@@ -112,7 +238,10 @@ public final class Store {
         dataDir.appendingPathComponent(dbFileName).path
     }
 
-    public init(dataDir: URL) throws {
+    /// `durable` sets `synchronous=FULL`: a commit survives a power loss. The analyzer needs this, because
+    /// screenshots are deleted after its commit.
+    public init(dataDir: URL, durable: Bool = false) throws {
+        self.dataDir = dataDir
         let fm = FileManager.default
         try fm.createDirectory(at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         chmod(dataDir.path, 0o700)
@@ -141,7 +270,7 @@ public final class Store {
                 Thread.sleep(forTimeInterval: 0.05)
             }
         }
-        try exec("PRAGMA synchronous=NORMAL")
+        try exec(durable ? "PRAGMA synchronous=FULL" : "PRAGMA synchronous=NORMAL")
         try exec("PRAGMA foreign_keys=ON")
         try migrate()
     }
@@ -156,14 +285,16 @@ public final class Store {
     }
 
     private func migrate() throws {
-        var version = try userVersion()
-        if version > Store.schemaVersion {
-            throw StoreError(message: "DB 버전(\(version))이 이 프로그램보다 새롭습니다.")
+        let opened = try userVersion()
+        if opened > Store.schemaVersion {
+            throw StoreError(message: "DB 버전(\(opened))이 이 프로그램보다 새롭습니다.")
         }
-        if version == Store.schemaVersion { return }
+        if opened == Store.schemaVersion { return }
+        // A version 1 database gets a copy before the upgrade. If the copy fails, no upgrade.
+        if opened == 1 { try backupVersion1() }
         try exec("BEGIN IMMEDIATE")
         do {
-            version = try userVersion()
+            var version = try userVersion()
             if version == 0 {
                 try exec("""
                 CREATE TABLE IF NOT EXISTS match(id TEXT PRIMARY KEY, started_at INTEGER, ended_at INTEGER,
@@ -176,11 +307,52 @@ public final class Store {
                   game_seconds INTEGER, sha256 TEXT NOT NULL, raw_json TEXT NOT NULL, UNIQUE(match_id, sha256));
                 PRAGMA user_version=1;
                 """)
+                version = 1
+            }
+            if version == 1 {
+                try exec("""
+                CREATE TABLE screen_analysis(match_id TEXT PRIMARY KEY REFERENCES match(id), analyzed_at INTEGER NOT NULL,
+                  reader_version INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('done','unsupported','no_hud')),
+                  frames INTEGER NOT NULL, hud_frames INTEGER NOT NULL, stage_mismatch INTEGER NOT NULL, verified INTEGER NOT NULL,
+                  match_ended_at INTEGER NOT NULL, last_frame_at INTEGER NOT NULL, cleaned_at INTEGER,
+                  names_valid INTEGER NOT NULL);
+                CREATE TABLE reading(id INTEGER PRIMARY KEY, match_id TEXT NOT NULL REFERENCES match(id), at INTEGER NOT NULL,
+                  kind TEXT NOT NULL CHECK(kind IN ('gold','level','xp','shop')), value TEXT NOT NULL, UNIQUE(match_id, at, kind));
+                CREATE TABLE augment_offer(id INTEGER PRIMARY KEY, match_id TEXT NOT NULL REFERENCES match(id), pick_no INTEGER NOT NULL CHECK(pick_no BETWEEN 1 AND 3),
+                  at INTEGER NOT NULL, slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 3), name TEXT NOT NULL, UNIQUE(match_id, pick_no, at, slot));
+                CREATE TABLE augment_pick(match_id TEXT NOT NULL REFERENCES match(id), pick_no INTEGER NOT NULL CHECK(pick_no BETWEEN 1 AND 3),
+                  name TEXT, source TEXT NOT NULL CHECK(source IN ('auto','manual','unknown')), score REAL, PRIMARY KEY(match_id, pick_no));
+                CREATE TABLE key_frame(match_id TEXT NOT NULL REFERENCES match(id), at INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(match_id, at, reason));
+                PRAGMA user_version=2;
+                """)
             }
             try exec("COMMIT")
         } catch {
             try? exec("ROLLBACK")
             throw error
+        }
+    }
+
+    /// Copies a version 1 database next to itself with `VACUUM INTO`. An existing copy stays.
+    private func backupVersion1() throws {
+        let target = dataDir.appendingPathComponent(Store.backupFileName).path
+        if FileManager.default.fileExists(atPath: target) { return }
+        let temp = target + ".tmp-\(getpid())"
+        unlink(temp)
+        defer { unlink(temp) }
+        let quoted = temp.replacingOccurrences(of: "'", with: "''")
+        do {
+            try exec("VACUUM INTO '\(quoted)'")
+        } catch {
+            throw StoreError(message: "버전 1 백업을 만들 수 없어 DB를 올리지 않았습니다. \(error)")
+        }
+        guard chmod(temp, 0o600) == 0 else {
+            throw StoreError(message: "버전 1 백업의 권한을 정할 수 없어 DB를 올리지 않았습니다.")
+        }
+        // Do not replace a copy that another process made in the meantime.
+        if FileManager.default.fileExists(atPath: target) { return }
+        guard rename(temp, target) == 0 else {
+            throw StoreError(message: "버전 1 백업을 저장할 수 없어 DB를 올리지 않았습니다.")
         }
     }
 
@@ -215,6 +387,7 @@ public final class Store {
             switch value {
             case .int(let v): sqlite3_bind_int64(stmt, index, v)
             case .text(let v): sqlite3_bind_text(stmt, index, v, -1, sqliteTransient)
+            case .real(let v): sqlite3_bind_double(stmt, index, v)
             case .null: sqlite3_bind_null(stmt, index)
             }
         }
@@ -518,10 +691,82 @@ public final class Store {
             }
         }
 
+        let analysis = try screenAnalysis(matchId: id)
+        try applyScreen(
+            matchId: id, timeline: timeline, readings: analysis?.state == "done", reports: &reports)
+
         return MatchReport(
             summary: summary, namesValid: timeline.namesValid,
             rounds: reports.keys.sorted().map { reports[$0]! },
-            loose: hasLoose ? loose : nil, meNote: meNote)
+            loose: hasLoose ? loose : nil, meNote: meNote, screenAnalysis: analysis,
+            unplacedPicks: try picks(matchId: id).filter { p in
+                !reports.values.contains { $0.screen?.pick?.pickNo == p.pickNo }
+            })
+    }
+
+    /// Adds gold, level, shop and augment lines to the rounds.
+    /// A start value is the first reading in the round. An end value is the last one in it.
+    /// Without readings only the picks are added, so that a pick set by hand shows.
+    private func applyScreen(
+        matchId: String, timeline: RoundTimeline, readings withReadings: Bool, reports: inout [Int: RoundReport]
+    ) throws {
+        struct Placed { var ordinal: Int; var value: String }
+        var series: [String: [Placed]] = [:]
+        for r in withReadings ? try readings(matchId: matchId) : [] {
+            guard let ordinal = timeline.ordinal(forEventAt: r.at) else { continue }
+            series[r.kind, default: []].append(Placed(ordinal: ordinal, value: r.value))
+        }
+        // Shops that brought a card the previous shop did not have.
+        var newShops: [Int: Int] = [:]
+        var previous: [String?]?
+        for shop in series["shop"] ?? [] {
+            guard let data = shop.value.data(using: .utf8),
+                  let array = (try? JSONSerialization.jsonObject(with: data)) as? [Any], array.count == 5
+            else { continue }
+            let names = array.map { $0 as? String }
+            let fresh = names.indices.contains { i in
+                guard let name = names[i], !name.isEmpty else { return false }
+                guard let last = previous else { return true }
+                // An unread card before is not a reason to count a new shop.
+                guard let before = last[i] else { return false }
+                return before != name
+            }
+            if fresh { newShops[shop.ordinal, default: 0] += 1 }
+            previous = names
+        }
+        let offerRows = withReadings ? try offers(matchId: matchId) : []
+        let pickRows = try picks(matchId: matchId)
+
+        // Only readings inside the round count. Nothing is carried over from an earlier round.
+        func span(_ kind: String, _ ordinal: Int) -> (start: Int?, end: Int?) {
+            let inside = (series[kind] ?? []).filter { $0.ordinal == ordinal }
+            return (inside.first.flatMap { Int($0.value) }, inside.last.flatMap { Int($0.value) })
+        }
+
+        for ordinal in reports.keys.sorted() {
+            var screen = RoundScreen()
+            let gold = span("gold", ordinal), level = span("level", ordinal)
+            screen.goldStart = gold.start
+            screen.goldEnd = gold.end
+            screen.levelStart = level.start
+            screen.levelEnd = level.end
+            screen.newShops = newShops[ordinal] ?? 0
+            if timeline.namesValid, let index = AugmentRounds.ordinals.firstIndex(of: ordinal) {
+                let pickNo = index + 1
+                screen.pickNo = pickNo
+                var sets: [Int64: [Int: String]] = [:]
+                for o in offerRows where o.pickNo == pickNo { sets[o.at, default: [:]][o.slot] = o.name }
+                screen.offers = sets.keys.sorted().map { at in
+                    (1...3).map { sets[at]?[$0] ?? "?" }
+                }
+                screen.pick = pickRows.first { $0.pickNo == pickNo }
+            }
+            var report = reports[ordinal]!
+            if withReadings || screen.pick != nil {
+                report.screen = screen
+                reports[ordinal] = report
+            }
+        }
     }
 
     private static func add(_ kind: String, _ subject: String, _ detail: String, to r: inout RoundReport) {
@@ -535,6 +780,181 @@ public final class Store {
         case "star_up": r.starUps.append((subject, Int(detail) ?? 0))
         case "item_drop": r.itemDrops.append((subject, detail))
         default: break
+        }
+    }
+}
+
+// MARK: - Screen analysis (schema 2)
+
+/// Pick numbers of the three augment rounds: 2-1, 3-2 and 4-2.
+public enum AugmentRounds {
+    /// Draft/combat ordinals of the augment rounds.
+    public static let ordinals = [5, 13, 20]
+    public static let names = ["2-1", "3-2", "4-2"]
+
+    public static func pickNo(roundName: String) -> Int? {
+        names.firstIndex(of: roundName).map { $0 + 1 }
+    }
+}
+
+extension Store {
+    /// Number of draft/combat marks of a match, and its last phase mark. Used for the live state.
+    public func phaseSummary(matchId: String) throws -> (roundMarks: Int, last: Phase?) {
+        let subjects = try rows(
+            "SELECT subject FROM event WHERE match_id = ?1 AND kind = 'phase' ORDER BY at, id", [.text(matchId)]
+        ) { $0.text(0) }
+        let phases = subjects.compactMap { Phase(rawValue: $0) }
+        return (phases.filter { $0 != .planning }.count, phases.last)
+    }
+
+    public func screenAnalysis(matchId: String) throws -> ScreenAnalysisRow? {
+        try rows(
+            """
+            SELECT match_id, analyzed_at, reader_version, state, frames, hud_frames, stage_mismatch, verified,
+              match_ended_at, last_frame_at, cleaned_at, names_valid
+            FROM screen_analysis WHERE match_id = ?1
+            """, [.text(matchId)]
+        ) {
+            ScreenAnalysisRow(
+                matchId: $0.text(0), analyzedAt: $0.int(1), readerVersion: Int($0.int(2)), state: $0.text(3),
+                frames: Int($0.int(4)), hudFrames: Int($0.int(5)), stageMismatch: Int($0.int(6)),
+                verified: $0.int(7) != 0, matchEndedAt: $0.int(8), lastFrameAt: $0.int(9), cleanedAt: $0.intOrNil(10),
+                namesValid: $0.int(11) != 0)
+        }.first
+    }
+
+    /// The analysis row if every condition for the cleanup that the database can check holds:
+    /// state `done`, valid names, the match ended at least 60 minutes ago, and it ended
+    /// at the time that the analysis saw.
+    public func cleanupCandidate(matchId: String, now: Int64) throws -> ScreenAnalysisRow? {
+        guard let row = try screenAnalysis(matchId: matchId), row.state == "done", row.namesValid,
+              let ended = try rows("SELECT ended_at FROM match WHERE id = ?1", [.text(matchId)], { $0.intOrNil(0) }).first ?? nil,
+              ended == row.matchEndedAt, now - ended >= Store.reconnectWaitMs
+        else { return nil }
+        return row
+    }
+
+    /// Commits the start of a cleanup.
+    public func markCleaned(matchId: String, at: Int64) throws {
+        try batch {
+            try beforeWrite()
+            try run("UPDATE screen_analysis SET cleaned_at = ?2 WHERE match_id = ?1 AND cleaned_at IS NULL", [.text(matchId), .int(at)])
+        }
+    }
+
+    /// Matches with a screen analysis that may still need a cleanup.
+    public func cleanupPending() throws -> [String] {
+        try rows("SELECT match_id FROM screen_analysis WHERE state = 'done' AND names_valid = 1") { $0.text(0) }
+    }
+
+    /// State of the screen analysis per match id.
+    public func screenStates() throws -> [String: String] {
+        Dictionary(
+            uniqueKeysWithValues: try rows("SELECT match_id, state FROM screen_analysis") { ($0.text(0), $0.text(1)) })
+    }
+
+    public func readings(matchId: String) throws -> [ReadingRow] {
+        try rows("SELECT at, kind, value FROM reading WHERE match_id = ?1 ORDER BY at, id", [.text(matchId)]) {
+            ReadingRow(at: $0.int(0), kind: $0.text(1), value: $0.text(2))
+        }
+    }
+
+    public func offers(matchId: String) throws -> [OfferRow] {
+        try rows(
+            "SELECT pick_no, at, slot, name FROM augment_offer WHERE match_id = ?1 ORDER BY pick_no, at, slot",
+            [.text(matchId)]
+        ) { OfferRow(pickNo: Int($0.int(0)), at: $0.int(1), slot: Int($0.int(2)), name: $0.text(3)) }
+    }
+
+    public func picks(matchId: String) throws -> [PickRow] {
+        try rows(
+            "SELECT pick_no, name, source, score FROM augment_pick WHERE match_id = ?1 ORDER BY pick_no",
+            [.text(matchId)]
+        ) {
+            PickRow(
+                pickNo: Int($0.int(0)), name: $0.textOrNil(1), source: $0.text(2),
+                score: sqlite3_column_type($0.stmt, 3) == SQLITE_NULL ? nil : sqlite3_column_double($0.stmt, 3))
+        }
+    }
+
+    public func keyFrames(matchId: String) throws -> [KeyFrameRow] {
+        try rows("SELECT at, reason FROM key_frame WHERE match_id = ?1 ORDER BY at, reason", [.text(matchId)]) {
+            KeyFrameRow(at: $0.int(0), reason: $0.text(1))
+        }
+    }
+
+    /// Replaces the earlier automatic result of a match in one transaction.
+    /// A pick that the user set by hand stays, and no automatic pick replaces it.
+    public func writeScreenResult(_ result: ScreenResult) throws {
+        try batch {
+            try beforeWrite()
+            let id = result.analysis.matchId
+            let key = [SQLValue.text(id)]
+            // A match whose cleanup began cannot be analyzed again: the originals are going.
+            if try screenAnalysis(matchId: id)?.cleanedAt != nil {
+                throw StoreError(message: "이미 화면을 정리한 판입니다")
+            }
+            try run("DELETE FROM reading WHERE match_id = ?1", key)
+            try run("DELETE FROM augment_offer WHERE match_id = ?1", key)
+            try run("DELETE FROM key_frame WHERE match_id = ?1", key)
+            try run("DELETE FROM augment_pick WHERE match_id = ?1 AND source != 'manual'", key)
+            let a = result.analysis
+            try run(
+                """
+                INSERT OR REPLACE INTO screen_analysis(match_id, analyzed_at, reader_version, state, frames, hud_frames,
+                  stage_mismatch, verified, match_ended_at, last_frame_at, cleaned_at, names_valid)
+                VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                """,
+                [.text(id), .int(a.analyzedAt), .int(Int64(a.readerVersion)), .text(a.state), .int(Int64(a.frames)),
+                 .int(Int64(a.hudFrames)), .int(Int64(a.stageMismatch)), .int(a.verified ? 1 : 0),
+                 .int(a.matchEndedAt), .int(a.lastFrameAt), .opt(a.cleanedAt), .int(a.namesValid ? 1 : 0)])
+            // Plain inserts: a row that breaks a constraint fails the whole transaction.
+            var seenReadings = Set<String>()
+            for r in result.readings where seenReadings.insert("\(r.at)/\(r.kind)").inserted {
+                try run(
+                    "INSERT INTO reading(match_id, at, kind, value) VALUES(?1, ?2, ?3, ?4)",
+                    [.text(id), .int(r.at), .text(r.kind), .text(r.value)])
+            }
+            for o in result.offers {
+                try run(
+                    "INSERT INTO augment_offer(match_id, pick_no, at, slot, name) VALUES(?1, ?2, ?3, ?4, ?5)",
+                    [.text(id), .int(Int64(o.pickNo)), .int(o.at), .int(Int64(o.slot)), .text(o.name)])
+            }
+            // Only manual picks are left now. No automatic pick takes their place.
+            let manual = Set(try rows("SELECT pick_no FROM augment_pick WHERE match_id = ?1", key) { Int($0.int(0)) })
+            for p in result.picks where !manual.contains(p.pickNo) {
+                try run(
+                    "INSERT INTO augment_pick(match_id, pick_no, name, source, score) VALUES(?1, ?2, ?3, ?4, ?5)",
+                    [.text(id), .int(Int64(p.pickNo)), .opt(p.name), .text(p.source), SQLValue.realText(p.score)])
+            }
+            for k in Set(result.keyFrames) {
+                try run(
+                    "INSERT INTO key_frame(match_id, at, reason) VALUES(?1, ?2, ?3)",
+                    [.text(id), .int(k.at), .text(k.reason)])
+            }
+        }
+    }
+
+    /// Sets the pick of an augment round by hand. Replaces an automatic result.
+    public func setManualPick(matchId: String, pickNo: Int, name: String) throws {
+        try batch {
+            try beforeWrite()
+            try run(
+                """
+                INSERT INTO augment_pick(match_id, pick_no, name, source, score) VALUES(?1, ?2, ?3, 'manual', NULL)
+                ON CONFLICT(match_id, pick_no) DO UPDATE SET name = excluded.name, source = 'manual', score = NULL
+                """, [.text(matchId), .int(Int64(pickNo)), .text(name)])
+        }
+    }
+}
+
+extension Store {
+    /// The phase marks of a match in time order.
+    public func phaseMarks(matchId: String) throws -> [PhaseMark] {
+        try rows(
+            "SELECT at, subject FROM event WHERE match_id = ?1 AND kind = 'phase' ORDER BY at, id", [.text(matchId)]
+        ) { ($0.int(0), $0.text(1)) }.compactMap { at, subject in
+            Phase(rawValue: subject).map { PhaseMark(at: at, phase: $0) }
         }
     }
 }

@@ -6,6 +6,35 @@ public enum TrackerNotice: Equatable, Sendable {
     case snapshotSaved(matchId: String)
 }
 
+/// What the log says about the match that is running now.
+public struct LiveState: Equatable, Sendable {
+    /// nil outside a match.
+    public var matchId: String?
+    /// Number of `draft` and `combat` marks so far. The round in preparation has this number plus one.
+    public var roundMarks: Int
+    /// The last phase mark of the match.
+    public var lastPhase: Phase?
+
+    public init(matchId: String? = nil, roundMarks: Int = 0, lastPhase: Phase? = nil) {
+        self.matchId = matchId
+        self.roundMarks = roundMarks
+        self.lastPhase = lastPhase
+    }
+}
+
+/// A `LiveState` that other threads may read.
+public final class LiveStateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var state = LiveState()
+
+    public init() {}
+
+    public var value: LiveState {
+        get { lock.lock(); defer { lock.unlock() }; return state }
+        set { lock.lock(); state = newValue; lock.unlock() }
+    }
+}
+
 /// Assigns log events to matches and writes them to the store.
 /// All writes are idempotent. Errors are kept in `error`; call `throwIfFailed()`.
 public final class MatchTracker {
@@ -14,6 +43,8 @@ public final class MatchTracker {
     public private(set) var error: Error?
     /// Distinct match ids that started in this tracker, in order.
     public private(set) var startedMatches: [String] = []
+    /// The match that is running now and its round count. Readable from any thread.
+    public let live = LiveStateBox()
 
     private var gameId: Int64?
     private var gameIdIsAuthoritative = false
@@ -81,12 +112,14 @@ public final class MatchTracker {
             let id = gameId.map { String($0) } ?? "log-\(at)"
             try store.beginMatch(id: id, at: at)
             open = (id, at)
+            try refreshLive(matchId: id)
             if !startedMatches.contains(id) { startedMatches.append(id) }
             onNotice?(.matchStarted(id: id))
         case .gameplayEnded(let date):
             if let current = open {
                 try store.endMatch(id: current.id, at: Self.ms(date), reason: "left")
                 open = nil
+                live.value = LiveState()
                 onNotice?(.matchEnded(id: current.id, reason: "left"))
             }
             clearGameId()
@@ -110,12 +143,20 @@ public final class MatchTracker {
         guard let current = open else { return }  // Events outside a match are dropped.
         try store.addEvent(matchId: current.id, at: at, kind: kind, subject: subject, actor: actor, detail: detail)
         if at > current.lastEventAt { open = (current.id, at) }
+        if kind == "phase" { try refreshLive(matchId: current.id) }
+    }
+
+    /// Takes the round count from the stored marks, so that a reread of the log does not count twice.
+    private func refreshLive(matchId: String) throws {
+        let summary = try store.phaseSummary(matchId: matchId)
+        live.value = LiveState(matchId: matchId, roundMarks: summary.roundMarks, lastPhase: summary.last)
     }
 
     private func closeOpenMatch() throws {
         guard let current = open else { return }
         try store.endMatch(id: current.id, at: current.lastEventAt, reason: "log_closed")
         open = nil
+        live.value = LiveState()
         onNotice?(.matchEnded(id: current.id, reason: "log_closed"))
     }
 
@@ -162,5 +203,23 @@ public enum LogImporter {
             }
         }
         return (matches, failures)
+    }
+}
+
+/// Checks that a finished match has the data that the log format promises.
+public enum HealthCheck {
+    /// A line for the user if rounds exist but purchases or board copies are missing.
+    /// A match that was already running when `watch` started may lack board copies.
+    public static func warning(for summary: MatchSummary, startedMidMatch: Bool) -> String? {
+        // A long match without any round: the phase lines are gone from the log.
+        if summary.roundCount == 0, let a = summary.startedAt, let b = summary.endedAt, b - a >= 5 * 60_000 {
+            return "경고: 패치로 기록 형식이 바뀌었을 수 있습니다. 판 \(summary.id)에 없는 항목: 라운드"
+        }
+        guard summary.roundCount >= 5 else { return nil }
+        var missing: [String] = []
+        if summary.purchaseCount == 0 { missing.append("구매") }
+        if summary.snapshotCount == 0 && !startedMidMatch { missing.append("보드 사본") }
+        if missing.isEmpty { return nil }
+        return "경고: 패치로 기록 형식이 바뀌었을 수 있습니다. 판 \(summary.id)에 없는 항목: \(missing.joined(separator: ", "))"
     }
 }
