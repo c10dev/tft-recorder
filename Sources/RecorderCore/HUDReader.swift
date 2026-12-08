@@ -107,10 +107,10 @@ public enum HUDText {
         return fullMatch(s, "[0-9]+/[0-9]+") ? s : nil
     }
 
-    /// Two or three digits.
+    /// Two or three digits, without a leading zero.
     public static func gold(_ raw: String) -> Int? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return fullMatch(s, "[0-9]{2,3}") ? Int(s) : nil
+        return fullMatch(s, "[1-9][0-9]{1,2}") ? Int(s) : nil
     }
 
     /// Name read from a shop card: without the marks at both ends. A `•` inside becomes a space.
@@ -147,6 +147,38 @@ public enum HUDText {
 
     private static func fullMatch(_ s: String, _ pattern: String) -> Bool {
         s.range(of: "^(?:\(pattern))$", options: .regularExpression) != nil
+    }
+}
+
+// MARK: - Gold rules (pure)
+
+public enum GoldRules {
+    /// True if the ink range is that of one digit: it starts right of 19 percent and ends left of
+    /// 50 percent of the width. False without ink.
+    public static func isLoneDigit(inkFrom lo: Int, to hi: Int, width: Int) -> Bool {
+        guard width > 0, lo >= 0, hi >= lo else { return false }
+        return Double(lo) / Double(width) >= 0.19 && Double(hi) / Double(width) <= 0.50
+    }
+
+    /// The value when the text is the same number `copies` times. Spaces are ignored, and O, o, I, l
+    /// and | count as digits. The number needs a digit count from `digits`. A number of two or more
+    /// digits must not start with 0.
+    public static func repeated(_ raw: String, copies: Int, digits: ClosedRange<Int>) -> Int? {
+        let text = raw.filter { !$0.isWhitespace }.map { c -> Character in
+            switch c {
+            case "O", "o": return "0"
+            case "I", "l", "|": return "1"
+            default: return c
+            }
+        }
+        guard copies > 0, !text.isEmpty, text.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        for d in digits where d > 0 && text.count == copies * d {
+            let unit = text.prefix(d)
+            guard (0..<copies).allSatisfy({ text.dropFirst($0 * d).prefix(d).elementsEqual(unit) }) else { return nil }
+            if d > 1, unit.first == "0" { return nil }
+            return Int(String(unit))
+        }
+        return nil
     }
 }
 
@@ -197,6 +229,24 @@ public enum ShopRules {
     /// Any letter or digit in the middle of the panel, whatever it says.
     public static func panelCoversShop(text: String) -> Bool {
         text.contains { $0.isLetter || $0.isNumber }
+    }
+
+    /// The name when the text says it `copies` times: "애니 애니 애니 애니" -> "애니", "멜멜멜멜" -> "멜",
+    /// a name of two words four times -> that name. Nil otherwise.
+    public static func repeatedName(_ raw: String, copies: Int = 4) -> String? {
+        let words = raw.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard copies > 0, !words.isEmpty else { return nil }
+        if words.count % copies == 0 {
+            let size = words.count / copies
+            let first = Array(words[0..<size])
+            if (1..<copies).allSatisfy({ Array(words[$0 * size..<($0 + 1) * size]) == first }) {
+                return first.joined(separator: " ")
+            }
+        }
+        let joined = words.joined()
+        guard joined.count % copies == 0 else { return nil }
+        let unit = String(joined.prefix(joined.count / copies))
+        return joined == String(repeating: unit, count: copies) ? unit : nil
     }
 
     /// Names this close (in characters) with the same picture are the same card.
@@ -277,6 +327,75 @@ enum ImageTools {
         return bytes
     }
 
+    /// Leftmost and rightmost column with a blue channel of 160 or more. Coins are not blue enough.
+    static func blueInk(_ image: CGImage) -> (lo: Int, hi: Int)? {
+        let c = canvas(image.width, image.height)
+        c.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        var lo = Int.max, hi = -1
+        for x in 0..<image.width {
+            for y in 0..<image.height where p[y * c.bytesPerRow + x * 4 + 2] >= 160 {
+                lo = min(lo, x)
+                hi = max(hi, x)
+            }
+        }
+        return hi < 0 ? nil : (lo, hi)
+    }
+
+    /// `copies` crops side by side, each enlarged three times, on the plain background. Then every
+    /// pixel becomes black on white by `shade` (red, green and blue in, one gray value out).
+    static func strip(_ image: CGImage, copies: Int, shade: (Int, Int, Int) -> Int) -> CGImage? {
+        let k = 3, margin = 60
+        let w = image.width * k, h = image.height * k
+        let c = canvas(copies * w + 2 * margin, h + 2 * margin)
+        c.setFillColor(background)
+        c.fill(CGRect(x: 0, y: 0, width: c.width, height: c.height))
+        for n in 0..<copies { c.draw(image, in: CGRect(x: margin + n * w, y: margin, width: w, height: h)) }
+        guard let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        for y in 0..<c.height {
+            for x in 0..<c.width {
+                let q = p + y * c.bytesPerRow + x * 4
+                let v = UInt8(min(255, max(0, shade(Int(q[0]), Int(q[1]), Int(q[2])))))
+                q[0] = v
+                q[1] = v
+                q[2] = v
+            }
+        }
+        return c.makeImage()
+    }
+
+    /// A name line enlarged three times in gray, black on white, cut 18 px right of the last ink
+    /// column, and repeated `copies` times on white. Nil without ink.
+    static func nameStrip(_ image: CGImage, copies: Int) -> CGImage? {
+        let k = 3, margin = 60
+        let w = image.width * k, h = image.height * k
+        guard let c = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
+        else { return nil }
+        c.interpolationQuality = .high
+        c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let p = c.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        for i in 0..<w * h { p[i] = UInt8(255 - min(255, max(0, (Int(p[i]) - 130) * 255 / 80))) }
+        var lastInk: Int?
+        for x in 0..<w {
+            var dark = 0
+            for y in 0..<h where p[y * w + x] < 100 { dark += 1 }
+            if dark >= 2 * k { lastInk = x }
+        }
+        guard let lastInk else { return nil }
+        let right = min(w, lastInk + 6 * k)
+        guard let line = c.makeImage()?.cropping(to: CGRect(x: 0, y: 0, width: right, height: h)),
+              let out = CGContext(
+                data: nil, width: copies * right + 2 * margin, height: h + 2 * margin, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
+        else { return nil }
+        out.setFillColor(gray: 1, alpha: 1)
+        out.fill(CGRect(x: 0, y: 0, width: out.width, height: out.height))
+        for n in 0..<copies { out.draw(line, in: CGRect(x: margin + n * right, y: margin, width: right, height: h)) }
+        return out.makeImage()
+    }
+
     /// Normalized shape vector of a crop (brightness minus mean, unit length).
     static func shapeVector(_ image: CGImage, side n: Int = 32) -> [Float] {
         let b = gray(image, width: n, height: n, quality: .high)
@@ -291,7 +410,7 @@ enum ImageTools {
 
 /// Reads the HUD with Vision. Needs no state, so one instance can serve many threads.
 public final class HUDReader: FrameReader {
-    public static let readerVersion = 1
+    public static let readerVersion = 2
     public var version: Int { HUDReader.readerVersion }
 
     public init() {}
@@ -325,9 +444,14 @@ public final class HUDReader: FrameReader {
         }
         let levelTextSeen = levelText.contains("레벨")
         if let c = ImageTools.crop(image, HUDLayout.gold) {
-            let goldText = try Self.text(c, languages: ["en-US"]).text
-            reading.gold = HUDText.gold(goldText)
-            if reading.gold == nil, levelTextSeen { reading.gold = try loneDigit(image) }
+            if levelTextSeen, let ink = ImageTools.blueInk(c),
+               GoldRules.isLoneDigit(inkFrom: ink.lo, to: ink.hi, width: c.width)
+            {
+                reading.gold = try loneGoldDigit(image)
+            } else {
+                reading.gold = HUDText.gold(try Self.text(c, languages: ["en-US"]).text)
+                if reading.gold == nil, levelTextSeen { reading.gold = try wideGold(c) }
+            }
         }
 
         // Shop: the pictures decide whether a slot is empty, Vision reads the names of the others.
@@ -342,8 +466,8 @@ public final class HUDReader: FrameReader {
         let deviations = art.map(ShopRules.deviation)
         var shopArt: [[UInt8]]?
         if ShopRules.isVisible(levelTextSeen: levelTextSeen, deviations: deviations) {
-            let names = try shopNames(image)
-            let slots = ShopRules.slots(names: names, deviations: deviations)
+            var names = try shopNames(image)
+            var slots = ShopRules.slots(names: names, deviations: deviations)
             // A shop without any name may be covered by a panel (sale, item, ...). Text in the middle of
             // the panel then means that the shop is not visible. A shop that was bought out has no text.
             var saleShown = false
@@ -351,6 +475,11 @@ public final class HUDReader: FrameReader {
                 saleShown = ShopRules.panelCoversShop(text: try Self.text(c, languages: ["ko-KR", "en-US"]).text)
             }
             if !saleShown {
+                // Short names are lost in the one-line read. Read each card with a name line again.
+                for i in 0..<5 where deviations[i] >= ShopRules.emptyArtDeviation && names[i].isEmpty {
+                    names[i] = try repeatedShopName(image, slot: i)
+                }
+                slots = ShopRules.slots(names: names, deviations: deviations)
                 reading.shop = slots
                 shopArt = art
             }
@@ -403,26 +532,38 @@ public final class HUDReader: FrameReader {
         return (found.map(\.string).joined(separator: " "), found.map(\.confidence).min() ?? 0)
     }
 
-    /// A lone digit is too little text for Vision. Repeat it three times and need all three to agree.
-    func loneDigit(_ image: CGImage) throws -> Int? {
-        guard let g = ImageTools.crop(image, HUDLayout.loneGoldDigit) else { return nil }
-        let k = 3
-        let c = ImageTools.canvas(g.width * k * 3 + 120, g.height * k + 120)
-        c.setFillColor(ImageTools.background)
-        c.fill(CGRect(x: 0, y: 0, width: c.width, height: c.height))
-        for n in 0..<3 { c.draw(g, in: CGRect(x: 60 + n * g.width * k, y: 60, width: g.width * k, height: g.height * k)) }
-        guard let strip = c.makeImage() else { return nil }
+    /// Text lines of a strip, left to right.
+    private func lines(_ strip: CGImage, languages: [String]) throws -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["en-US"]
+        request.recognitionLanguages = languages
         request.usesLanguageCorrection = false
         try VNImageRequestHandler(cgImage: strip).perform([request])
-        let t = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined()
-            .replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "O", with: "0")
-            .replacingOccurrences(of: "I", with: "1").replacingOccurrences(of: "l", with: "1")
-            .replacingOccurrences(of: "|", with: "1")
-        guard t.count == 3, Set(t).count == 1, let d = t.first, d.isASCII, d.isNumber else { return nil }
-        return Int(String(d))
+        return (request.results ?? []).sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+            .compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+    }
+
+    /// A lone digit is too little text for Vision. Repeat it five times and need all five to agree.
+    func loneGoldDigit(_ image: CGImage) throws -> Int? {
+        guard let g = ImageTools.crop(image, HUDLayout.loneGoldDigit),
+              let strip = ImageTools.strip(g, copies: 5, shade: { r, gr, b in 255 - ((r + gr + b) / 3 - 60) * 255 / 140 })
+        else { return nil }
+        return GoldRules.repeated(try lines(strip, languages: ["en-US"]), copies: 5, digits: 1...1)
+    }
+
+    /// The whole gold region repeated three times, for a number that the first read missed.
+    func wideGold(_ g: CGImage) throws -> Int? {
+        guard let strip = ImageTools.strip(g, copies: 3, shade: { _, _, b in 255 - (b - 120) * 255 / 80 })
+        else { return nil }
+        return GoldRules.repeated(try lines(strip, languages: ["en-US"]), copies: 3, digits: 2...3)
+    }
+
+    /// One shop name read alone: the name line repeated four times. Needs the same name four times.
+    func repeatedShopName(_ image: CGImage, slot: Int) throws -> String {
+        guard let g = ImageTools.crop(image, HUDLayout.shopNames[slot]), let strip = ImageTools.nameStrip(g, copies: 4)
+        else { return "" }
+        let text = try lines(strip, languages: ["ko-KR"])
+        return ShopRules.repeatedName(text).map(HUDText.shopName) ?? ""
     }
 
     /// The five shop names from one request: the name lines side by side, each word put in a slot

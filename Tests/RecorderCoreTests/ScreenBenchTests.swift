@@ -130,7 +130,7 @@ final class ScreenBenchTests: XCTestCase {
                 }
             }
         }
-        print("shop: names \(total) correct \(correct) wrong \(wrong) unread \(unread) taken as empty \(emptied) \(bad.prefix(8))")
+        print("shop: names \(total) correct \(correct) wrong \(wrong) unread \(unread) taken as empty \(emptied) \(bad)")
         XCTAssertGreaterThan(total, 0)
         XCTAssertGreaterThanOrEqual(Double(correct) / Double(total), 0.99)
         XCTAssertEqual(wrong, 0)
@@ -163,20 +163,77 @@ final class ScreenBenchTests: XCTestCase {
         XCTAssertNil(try HUDReader().read(frameAt: url).reading.shop)
     }
 
+    // MARK: Hand-checked truth files
+
+    /// `gold_truth.txt`: `<ms> <value>` per line. `-` means no gold on the screen, `?59` means nil or 59.
+    func testGoldTruth() throws {
+        let dir = try benchDir()
+        let file = dir.appendingPathComponent("gold_truth.txt")
+        guard FileManager.default.fileExists(atPath: file.path) else { throw XCTSkip("no gold_truth.txt") }
+        let reader = HUDReader()
+        var total = 0, wrong: [String] = [], unread = 0
+        for line in try lines(file) {
+            let parts = line.split(separator: " ").map(String.init)
+            guard parts.count == 2 else { continue }
+            let read = try reader.read(frameAt: dir.appendingPathComponent("match/\(parts[0]).heic"))
+            let got = read.reading.gold
+            total += 1
+            switch parts[1] {
+            case "-":
+                if let got { wrong.append("\(parts[0]): truth none, read \(got)") }
+            case let t where t.hasPrefix("?"):
+                if let got, String(got) != String(t.dropFirst()) { wrong.append("\(parts[0]): truth nil or \(t.dropFirst()), read \(got)") }
+            case let t:
+                if let got {
+                    if String(got) != t { wrong.append("\(parts[0]): truth \(t), read \(got)") }
+                } else {
+                    unread += 1
+                }
+            }
+        }
+        print("gold: lines \(total) wrong \(wrong.count) unread \(unread)")
+        for w in wrong { print("  \(w)") }
+        XCTAssertGreaterThan(total, 0)
+        XCTAssertEqual(wrong, [])
+        XCTAssertLessThanOrEqual(Double(unread) / Double(max(total, 1)), 0.02)
+    }
+
+    /// `shop_truth.txt`: `<ms> <slot> <name>` per line. The name may have spaces.
+    func testShortShopNames() throws {
+        let dir = try benchDir()
+        let file = dir.appendingPathComponent("shop_truth.txt")
+        guard FileManager.default.fileExists(atPath: file.path) else { throw XCTSkip("no shop_truth.txt") }
+        let reader = HUDReader()
+        var total = 0, unread = 0
+        var wrong: [String] = []
+        for line in try lines(file) {
+            let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+            guard parts.count == 3, let slot = Int(parts[1]), (0..<5).contains(slot) else { continue }
+            let read = try reader.read(frameAt: dir.appendingPathComponent("match/\(parts[0]).heic"))
+            total += 1
+            if case .name(let n)? = read.reading.shop?[slot] {
+                if n != parts[2] { wrong.append("\(parts[0]) \(slot): truth \(parts[2]), read \(n)") }
+            } else {
+                unread += 1
+            }
+        }
+        print("short shop names: lines \(total) wrong \(wrong.count) unread \(unread)")
+        for w in wrong { print("  \(w)") }
+        XCTAssertGreaterThan(total, 0)
+        XCTAssertEqual(wrong, [])
+        XCTAssertLessThanOrEqual(Double(unread) / Double(max(total, 1)), 0.10)
+    }
+
     // MARK: Augments
 
-    /// Copies the screenshots of the three augment preparations and the real database, then runs
-    /// the analyzer. `TFT_BENCH_DB` may name the folder with `recorder.sqlite`; the default is
-    /// `dbAtev` next to the bench folder.
-    func testAugmentOffersAndPicks() throws {
-        let dir = try benchDir()
+    /// Copies the screenshots of the three augment preparations and the real database into a
+    /// temporary folder, then runs the analyzer. `TFT_BENCH_DB` may name the folder with
+    /// `recorder.sqlite`; the default is `dbAtev` next to the bench folder (`db` in it for a truth file). `dropPicks` deletes the
+    /// pick rows of the copy first, so that a hand-set (`manual`) pick does not hide the `auto` one.
+    private func analyzeAugments(
+        dir: URL, dbDir: URL, dropPicks: Bool
+    ) throws -> (offers: [Int: [[String]]], picks: [PickRow]) {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: dir.appendingPathComponent("aug4.txt").path) else { throw XCTSkip("no aug4.txt") }
-        let dbDir = ProcessInfo.processInfo.environment["TFT_BENCH_DB"].map { URL(fileURLWithPath: $0) }
-            ?? dir.deletingLastPathComponent().appendingPathComponent("dbAtev")
-        guard fm.fileExists(atPath: dbDir.appendingPathComponent("recorder.sqlite").path) else {
-            throw XCTSkip("no recorder.sqlite next to the bench folder")
-        }
         let tmp = fm.temporaryDirectory.appendingPathComponent("tftrec-bench-" + UUID().uuidString)
         defer { try? fm.removeItem(at: tmp) }
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -195,11 +252,15 @@ final class ScreenBenchTests: XCTestCase {
             }
         }
         let store = try Store(dataDir: tmp)
+        if dropPicks { try store.run("DELETE FROM augment_pick WHERE match_id = ?1", [.text(matchId)]) }
         let analyzer = ScreenAnalyzer(store: store, reader: HUDReader(), options: AnalyzerOptions(keepFrames: true))
         let started = Date()
         let outcome = analyzer.analyze(matchId: matchId)
         print("augment windows: \(Date().timeIntervalSince(started)) s")
-        guard case .analyzed = outcome else { return XCTFail("\(outcome)") }
+        guard case .analyzed = outcome else {
+            XCTFail("\(outcome)")
+            return ([:], [])
+        }
 
         var sets: [Int: [[String]]] = [:]
         let rows = try store.offers(matchId: matchId)
@@ -214,6 +275,28 @@ final class ScreenBenchTests: XCTestCase {
         for p in 1...3 { print("pick \(p): \(sets[p] ?? [])") }
         let picks = try store.picks(matchId: matchId)
         print("picks: \(picks)")
+        return (sets, picks)
+    }
+
+    private func augmentDB(_ dir: URL, fallback: URL) throws -> URL {
+        let dbDir = ProcessInfo.processInfo.environment["TFT_BENCH_DB"].map { URL(fileURLWithPath: $0) } ?? fallback
+        guard FileManager.default.fileExists(atPath: dbDir.appendingPathComponent("recorder.sqlite").path) else {
+            throw XCTSkip("no recorder.sqlite next to the bench folder")
+        }
+        return dbDir
+    }
+
+    /// The expectations of the first match (`probe`). A folder with `augment_truth.txt` is tested by
+    /// `testAugmentTruthFile` instead.
+    func testAugmentOffersAndPicks() throws {
+        let dir = try benchDir()
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.appendingPathComponent("aug4.txt").path) else { throw XCTSkip("no aug4.txt") }
+        guard !fm.fileExists(atPath: dir.appendingPathComponent("augment_truth.txt").path) else {
+            throw XCTSkip("augment_truth.txt is there: see testAugmentTruthFile")
+        }
+        let (sets, picks) = try analyzeAugments(dir: dir, dbDir: try augmentDB(dir, fallback: dir.deletingLastPathComponent().appendingPathComponent("dbAtev")),
+            dropPicks: false)
         XCTAssertEqual(sets[1]?.first, ["출정", "사신", "복제"])
         XCTAssertEqual(sets[1]?.last, ["후방 설계도", "강철의 심장", "복제"])
         XCTAssertEqual(sets[2]?.first, ["고단수", "화력 집중", "유리 대포"])
@@ -226,5 +309,33 @@ final class ScreenBenchTests: XCTestCase {
         XCTAssertEqual(picks.first { $0.pickNo == 3 }?.name, "U.R.F")
         XCTAssertEqual(picks.first { $0.pickNo == 3 }?.source, "auto")
         XCTAssertEqual(picks.first { $0.pickNo == 2 }?.source, "unknown")
+    }
+
+    /// `augment_truth.txt`: `offer <n> a/b/c` lines (all offers of pick n, in order) and `pick <n> <name>`.
+    func testAugmentTruthFile() throws {
+        let dir = try benchDir()
+        let file = dir.appendingPathComponent("augment_truth.txt")
+        guard FileManager.default.fileExists(atPath: file.path) else { throw XCTSkip("no augment_truth.txt") }
+        var wantOffers: [Int: [[String]]] = [:]
+        var wantPicks: [Int: String] = [:]
+        for line in try lines(file) {
+            let parts = line.split(separator: " ", maxSplits: 2).map(String.init)
+            guard parts.count == 3, let n = Int(parts[1]) else { continue }
+            if parts[0] == "offer" {
+                wantOffers[n, default: []].append(parts[2].components(separatedBy: "/"))
+            } else if parts[0] == "pick" {
+                wantPicks[n] = parts[2]
+            }
+        }
+        let (sets, picks) = try analyzeAugments(dir: dir, dbDir: try augmentDB(dir, fallback: dir.appendingPathComponent("db")),
+            dropPicks: true)
+        for n in wantOffers.keys.sorted() {
+            XCTAssertEqual(sets[n] ?? [], wantOffers[n], "offers of pick \(n)")
+        }
+        for n in wantPicks.keys.sorted() {
+            let pick = picks.first { $0.pickNo == n }
+            XCTAssertEqual(pick?.name, wantPicks[n], "pick \(n)")
+            XCTAssertEqual(pick?.source, "auto", "pick \(n)")
+        }
     }
 }

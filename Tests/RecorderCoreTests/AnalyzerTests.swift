@@ -221,6 +221,132 @@ final class AnalyzerTests: TempDirTestCase {
         XCTAssertEqual(keys.filter { $0.reason == "pick" }.count, 1)
     }
 
+    /// Offers in round 5: slot 0 shows `slot0` in turn (name, confidence), the other cards stay B and C.
+    /// Pictures: card of slot s is `unitVector(s)`; `art` can give a screenshot of slot 0 another picture
+    /// (by the index of the reading). `others` gives the names of the other two cards in a screenshot.
+    /// `nextAfter` is the time from the last offer to the next screenshot. The icon afterwards is card 0.
+    func runSlot0(
+        _ slot0: [(String, Float)], gap: Int64 = 1000, art: [Int: [[Float]]] = [:], others: [Int: [String?]] = [:],
+        nextAfter: Int64? = 500
+    ) throws -> (picks: [PickRow], offers: [[String]], keys: [KeyFrameRow]) {
+        let store = try makeMatch2()
+        let reader = FakeReader()
+        for (k, row) in slot0.enumerated() {
+            let f = try addFrame(
+                reader, at: prep(5, 1000 + Int64(k) * gap),
+                HUDReading(level: 4, augmentOffer: [row.0] + (others[k] ?? ["B", "C"])), confidence: [row.1, 0.9, 0.9])
+            for slot in 0..<3 { reader.setVariants(f, slot: slot, slot == 0 ? art[k] ?? [unitVector(0)] : [unitVector(slot)]) }
+        }
+        if let nextAfter {
+            try addFrame(reader, at: prep(5, 1000 + Int64(slot0.count - 1) * gap + nextAfter), HUDReading(level: 4))
+        }
+        for k in 0..<5 {
+            let f = try addFrame(reader, at: prep(5, 8000 + Int64(k) * 1000), HUDReading(level: 4))
+            reader.setIcon(f, unitVector(0))
+        }
+        guard case .analyzed = analyzer(store, reader, keep: true).analyze(matchId: matchId) else {
+            XCTFail("not analyzed")
+            return ([], [], [])
+        }
+        let rows = try store.offers(matchId: matchId)
+        let sets = Set(rows.map(\.at)).sorted().map { at in rows.filter { $0.at == at }.map(\.name) }
+        return (try store.picks(matchId: matchId), sets, try store.keyFrames(matchId: matchId))
+    }
+
+    func repeated(_ name: String, _ confidence: Float, _ n: Int) -> [(String, Float)] {
+        Array(repeating: (name, confidence), count: n)
+    }
+
+    /// The last screenshot with the cards shows a wrong name for card A. The picture is the same card.
+    func testMisreadNameOfAFadingCardDoesNotChangeOffersOrPick() throws {
+        let r = try runSlot0(repeated("작은 꾸러미", 0.9, 3) + [(". 적은 꾸러미", 0.3)])
+        XCTAssertEqual(r.picks, [PickRow(pickNo: 1, name: "작은 꾸러미", source: "auto", score: 1.0)])
+        XCTAssertEqual(r.offers, [["작은 꾸러미", "B", "C"]])
+    }
+
+    func testRomanNumeralNoiseGivesOneOfferAndAnAutoPick() throws {
+        let r = try runSlot0(repeated("유리 대포 II", 1.0, 4) + [("유리 대포 |I", 0.3)])
+        XCTAssertEqual(r.offers, [["유리 대포 II", "B", "C"]])
+        XCTAssertEqual(r.picks.map(\.source), ["auto"])
+        XCTAssertEqual(r.picks.first?.name, "유리 대포 II")
+    }
+
+    /// Different real augments with the same picture are never joined: two offers and no pick.
+    func testRealLookalikesStayApartAndThePickIsUnknown() throws {
+        let cases: [[(String, Float)]] = [
+            repeated("엄청나게 이로운 효과!", 1, 3) + repeated("엄청나게! 이로운! 효과!", 1, 2),
+            repeated("유리 대포", 1, 3) + repeated("유리 대포 ||", 1, 3),
+            repeated("전사 수습생", 1, 3) + repeated("탱커 수습생", 0.5, 2),
+            repeated("작은 꾸러미", 0.5, 2) + repeated("적은 꾸러미", 0.3, 3),
+        ]
+        for rows in cases {
+            let r = try runSlot0(rows)
+            XCTAssertEqual(r.offers.count, 2, "\(rows[0].0)")
+            XCTAssertEqual(r.picks.map(\.source), ["unknown"], "\(rows[0].0)")
+        }
+        let r = try runSlot0(repeated("유리 대포", 1, 3) + repeated("유리 대포II", 0.5, 2) + [("유리 대포 H", 0.5)])
+        XCTAssertGreaterThanOrEqual(r.offers.count, 2)
+        XCTAssertEqual(r.picks.map(\.source), ["unknown"])
+    }
+
+    /// Another picture means another card, even when the name looks the same.
+    func testPictureDecidesWhetherANameIsJoined() throws {
+        let rows = repeated("작은 꾸러미", 0.9, 3) + [("적은 꾸러미", 0.3)]
+        let other = try runSlot0(rows, art: [3: [unitVector(5)]])
+        XCTAssertEqual(other.offers.count, 2, "not joined")
+        XCTAssertEqual(other.picks.first?.name, "작은 꾸러미")
+        XCTAssertEqual(other.picks.first?.source, "auto")
+        let same = try runSlot0(rows)
+        XCTAssertEqual(same.offers.count, 1)
+    }
+
+    func testScreenshotsFarApartAreNotJoined() throws {
+        let r = try runSlot0(repeated("작은 꾸러미", 0.9, 3) + [("적은 꾸러미", 0.3)], gap: 1500)
+        XCTAssertEqual(r.offers.count, 2)
+    }
+
+    /// A corrected screenshot is not a picture candidate: its bad picture changes nothing.
+    func testCorrectedScreenshotIsNotAPictureCandidate() throws {
+        // The first reading is wrong and its picture is bad, except that the middle variant matches.
+        let r = try runSlot0([("적은 꾸러미", 0.3)] + repeated("작은 꾸러미", 0.9, 3),
+                             art: [0: [unitVector(5), unitVector(0), unitVector(5)]])
+        XCTAssertEqual(r.offers, [["작은 꾸러미", "B", "C"]])
+        XCTAssertEqual(r.picks, [PickRow(pickNo: 1, name: "작은 꾸러미", source: "auto", score: 1.0)])
+    }
+
+    /// Every change of the names as read keeps its screenshot, whatever the other slots show.
+    func testKeepsTheScreenshotOfEveryReadChange() throws {
+        func kept(_ rows: [(String, Float)], others: [Int: [String?]] = [:]) throws -> [Int64] {
+            try runSlot0(rows, others: others).keys.filter { $0.reason == "offer" }.map { ($0.at - prep(5, 1000)) / 1000 }
+        }
+        let first = [("적은 꾸러미", Float(0.3))] + repeated("작은 꾸러미", 0.9, 3)
+        XCTAssertEqual(try kept(first), [0, 1])
+        XCTAssertEqual(try kept(repeated("작은 꾸러미", 0.9, 3)), [0])
+        // A mark or an unread name in another slot does not lose the first readable screenshot.
+        let marked: [String?] = ["B", ". C"], unread: [String?] = ["B", nil]
+        XCTAssertEqual(try kept(first, others: [0: marked, 1: marked, 2: marked, 3: marked]), [0, 1])
+        XCTAssertEqual(try kept(first, others: [0: unread, 1: unread, 2: unread, 3: unread]), [0, 1])
+        XCTAssertEqual(try kept(first, others: [1: marked, 2: [". B", "C"]]), [0, 1, 2, 3])
+        // The screenshot of a corrected last reading stays as evidence.
+        XCTAssertEqual(try kept(repeated("작은 꾸러미", 0.9, 3) + [("적은 꾸러미", 0.3)]), [0, 3])
+    }
+
+    /// Nothing shows how long the last card was visible when the next screenshot is late.
+    func testLastReadingBeforeACaptureGapIsNotJoined() throws {
+        let rows = repeated("전사 수습생", 1, 2) + [("탱커 수습생", Float(0.5))]
+        let r = try runSlot0(rows, nextAfter: nil)
+        XCTAssertEqual(r.offers.count, 2)
+        XCTAssertEqual(r.picks.map(\.source), ["unknown"])
+        XCTAssertEqual(try runSlot0(rows, nextAfter: 1001).offers.count, 2)
+        XCTAssertEqual(try runSlot0(rows, nextAfter: 1000).offers.count, 1)
+    }
+
+    func testTwoMisreadScreenshotsAtTheStartAreNotJoined() throws {
+        let r = try runSlot0(repeated("적은 꾸러미", 0.3, 2) + repeated("작은 꾸러미", 0.9, 3), gap: 500)
+        XCTAssertEqual(r.offers.count, 2)
+        XCTAssertEqual(r.picks.map(\.source), ["unknown"])
+    }
+
     func testUnclearIconGivesAnUnknownPick() throws {
         let store = try makeMatch2()
         let reader = FakeReader()

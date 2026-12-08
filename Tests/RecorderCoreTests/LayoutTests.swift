@@ -95,6 +95,46 @@ final class LayoutTests: XCTestCase {
         XCTAssertEqual(HUDText.shopName("바이."), "바이")
     }
 
+    func testGoldRejectsLeadingZero() {
+        XCTAssertNil(HUDText.gold("00"))
+        XCTAssertNil(HUDText.gold("05"))
+        XCTAssertEqual(HUDText.gold("10"), 10)
+    }
+
+    func testRepeatedGold() {
+        XCTAssertEqual(GoldRules.repeated("00000", copies: 5, digits: 1...1), 0)
+        XCTAssertEqual(GoldRules.repeated("8 8 8 8 8", copies: 5, digits: 1...1), 8)
+        XCTAssertEqual(GoldRules.repeated("O l | I o", copies: 5, digits: 1...1), nil, "O and 1 mixed")
+        XCTAssertEqual(GoldRules.repeated("I l | I I", copies: 5, digits: 1...1), 1)
+        XCTAssertNil(GoldRules.repeated("5858585858", copies: 5, digits: 1...1))
+        XCTAssertEqual(GoldRules.repeated("58 58 58", copies: 3, digits: 2...3), 58)
+        XCTAssertNil(GoldRules.repeated("58 58 59", copies: 3, digits: 2...3))
+        XCTAssertNil(GoldRules.repeated("8888", copies: 5, digits: 1...1))
+        XCTAssertNil(GoldRules.repeated("050505", copies: 3, digits: 2...3))
+        XCTAssertEqual(GoldRules.repeated("100100100", copies: 3, digits: 2...3), 100)
+        XCTAssertNil(GoldRules.repeated("", copies: 3, digits: 2...3))
+    }
+
+    func testLoneDigitInkRange() {
+        XCTAssertTrue(GoldRules.isLoneDigit(inkFrom: 16, to: 30, width: 67))
+        XCTAssertTrue(GoldRules.isLoneDigit(inkFrom: 18, to: 26, width: 67))
+        XCTAssertFalse(GoldRules.isLoneDigit(inkFrom: 7, to: 38, width: 67))
+        XCTAssertFalse(GoldRules.isLoneDigit(inkFrom: 9, to: 34, width: 67))
+        XCTAssertFalse(GoldRules.isLoneDigit(inkFrom: 999, to: -1, width: 67), "no ink")
+    }
+
+    func testRepeatedShopName() {
+        XCTAssertEqual(ShopRules.repeatedName("멜멜멜멜"), "멜")
+        XCTAssertEqual(ShopRules.repeatedName("멜 멜 멜 멜"), "멜")
+        XCTAssertEqual(ShopRules.repeatedName("애니 애니 애니 애니"), "애니")
+        XCTAssertEqual(ShopRules.repeatedName("애니애니애니애니"), "애니")
+        XCTAssertEqual(ShopRules.repeatedName("미스 포츈 미스 포츈 미스 포츈 미스 포츈"), "미스 포츈")
+        XCTAssertNil(ShopRules.repeatedName("애니 애니 애니"))
+        XCTAssertNil(ShopRules.repeatedName("애니 애니 애니 바드"))
+        XCTAssertNil(ShopRules.repeatedName("멜멜멜"))
+        XCTAssertNil(ShopRules.repeatedName(""))
+    }
+
     func testShopSlotRules() {
         XCTAssertEqual(ShopRules.slots(names: ["a", "", "c", "", "e"], deviations: [30, 30, 24.9, 3, 25]),
                        [.name("a"), .unread, .empty, .empty, .name("e")])
