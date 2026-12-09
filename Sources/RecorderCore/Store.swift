@@ -86,6 +86,8 @@ public struct RoundScreen: Sendable {
     public var pick: PickRow?
     /// The pick number of an augment round, or nil.
     public var pickNo: Int?
+    /// The trait panel of the last planning screenshot of the round.
+    public var traits: [TraitRow] = []
 }
 
 public struct RoundReport: Sendable {
@@ -224,8 +226,9 @@ public struct ScreenResult: Sendable {
 /// SQLite wrapper. Not thread-safe: use one instance from one thread.
 public final class Store {
     public static let dbFileName = "recorder.sqlite"
-    public static let schemaVersion: Int32 = 2
-    public static let backupFileName = "recorder.v1.backup.sqlite"
+    public static let schemaVersion: Int32 = 3
+    public static func backupFileName(version: Int32) -> String { "recorder.v\(version).backup.sqlite" }
+    public static let backupFileName = backupFileName(version: 1)
     public static let reconnectWaitMs: Int64 = 60 * 60 * 1000
 
     public let dataDir: URL
@@ -290,8 +293,8 @@ public final class Store {
             throw StoreError(message: "DB 버전(\(opened))이 이 프로그램보다 새롭습니다.")
         }
         if opened == Store.schemaVersion { return }
-        // A version 1 database gets a copy before the upgrade. If the copy fails, no upgrade.
-        if opened == 1 { try backupVersion1() }
+        // A version 1 or 2 database gets a copy before the upgrade. If the copy fails, no upgrade.
+        if opened == 1 || opened == 2 { try backup(version: opened) }
         try exec("BEGIN IMMEDIATE")
         do {
             var version = try userVersion()
@@ -325,6 +328,19 @@ public final class Store {
                 CREATE TABLE key_frame(match_id TEXT NOT NULL REFERENCES match(id), at INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(match_id, at, reason));
                 PRAGMA user_version=2;
                 """)
+                version = 2
+            }
+            if version == 2 {
+                try exec("""
+                CREATE TABLE trait_scan(match_id TEXT PRIMARY KEY REFERENCES match(id), analyzed_at INTEGER NOT NULL,
+                  trait_version INTEGER NOT NULL);
+                CREATE TABLE trait_reading(match_id TEXT NOT NULL REFERENCES match(id), at INTEGER NOT NULL,
+                  slot INTEGER NOT NULL CHECK(slot BETWEEN 1 AND 9),
+                  tier TEXT NOT NULL CHECK(tier IN ('off','bronze','silver','gold','unique','other','covered')),
+                  name TEXT, count INTEGER, PRIMARY KEY(match_id, at, slot));
+                PRAGMA user_version=3;
+                """)
+                version = 3
             }
             try exec("COMMIT")
         } catch {
@@ -333,9 +349,9 @@ public final class Store {
         }
     }
 
-    /// Copies a version 1 database next to itself with `VACUUM INTO`. An existing copy stays.
-    private func backupVersion1() throws {
-        let target = dataDir.appendingPathComponent(Store.backupFileName).path
+    /// Copies a database of `version` next to itself with `VACUUM INTO`. An existing copy stays.
+    private func backup(version: Int32) throws {
+        let target = dataDir.appendingPathComponent(Store.backupFileName(version: version)).path
         if FileManager.default.fileExists(atPath: target) { return }
         let temp = target + ".tmp-\(getpid())"
         unlink(temp)
@@ -344,15 +360,15 @@ public final class Store {
         do {
             try exec("VACUUM INTO '\(quoted)'")
         } catch {
-            throw StoreError(message: "버전 1 백업을 만들 수 없어 DB를 올리지 않았습니다. \(error)")
+            throw StoreError(message: "버전 \(version) 백업을 만들 수 없어 DB를 올리지 않았습니다. \(error)")
         }
         guard chmod(temp, 0o600) == 0 else {
-            throw StoreError(message: "버전 1 백업의 권한을 정할 수 없어 DB를 올리지 않았습니다.")
+            throw StoreError(message: "버전 \(version) 백업의 권한을 정할 수 없어 DB를 올리지 않았습니다.")
         }
         // Do not replace a copy that another process made in the meantime.
         if FileManager.default.fileExists(atPath: target) { return }
         guard rename(temp, target) == 0 else {
-            throw StoreError(message: "버전 1 백업을 저장할 수 없어 DB를 올리지 않았습니다.")
+            throw StoreError(message: "버전 \(version) 백업을 저장할 수 없어 DB를 올리지 않았습니다.")
         }
     }
 
@@ -734,6 +750,19 @@ public final class Store {
             if fresh { newShops[shop.ordinal, default: 0] += 1 }
             previous = names
         }
+        // The traits of a round are those of its last `planning` key frame. No rows there: no trait lines.
+        var traitsByRound: [Int: [TraitRow]] = [:]
+        if withReadings {
+            var lastPlanning: [Int: Int64] = [:]
+            for k in try keyFrames(matchId: matchId) where k.reason == "planning" {
+                guard let ordinal = timeline.ordinal(forEventAt: k.at) else { continue }
+                lastPlanning[ordinal] = max(lastPlanning[ordinal] ?? k.at, k.at)
+            }
+            for t in try traits(matchId: matchId) {
+                guard let ordinal = timeline.ordinal(forEventAt: t.at), lastPlanning[ordinal] == t.at else { continue }
+                traitsByRound[ordinal, default: []].append(t.row)
+            }
+        }
         let offerRows = withReadings ? try offers(matchId: matchId) : []
         let pickRows = try picks(matchId: matchId)
 
@@ -751,6 +780,7 @@ public final class Store {
             screen.levelStart = level.start
             screen.levelEnd = level.end
             screen.newShops = newShops[ordinal] ?? 0
+            screen.traits = traitsByRound[ordinal] ?? []
             if timeline.namesValid, let index = AugmentRounds.ordinals.firstIndex(of: ordinal) {
                 let pickNo = index + 1
                 screen.pickNo = pickNo
@@ -897,6 +927,8 @@ extension Store {
             try run("DELETE FROM reading WHERE match_id = ?1", key)
             try run("DELETE FROM augment_offer WHERE match_id = ?1", key)
             try run("DELETE FROM key_frame WHERE match_id = ?1", key)
+            try run("DELETE FROM trait_reading WHERE match_id = ?1", key)
+            try run("DELETE FROM trait_scan WHERE match_id = ?1", key)
             try run("DELETE FROM augment_pick WHERE match_id = ?1 AND source != 'manual'", key)
             let a = result.analysis
             try run(
@@ -955,6 +987,65 @@ extension Store {
             "SELECT at, subject FROM event WHERE match_id = ?1 AND kind = 'phase' ORDER BY at, id", [.text(matchId)]
         ) { ($0.int(0), $0.text(1)) }.compactMap { at, subject in
             Phase(rawValue: subject).map { PhaseMark(at: at, phase: $0) }
+        }
+    }
+}
+
+// MARK: - Traits (schema 3)
+
+extension Store {
+    /// Matches with a finished analysis whose trait scan is missing or stale. Oldest first.
+    public func traitsPending() throws -> [String] {
+        try rows(
+            """
+            SELECT a.match_id FROM screen_analysis a JOIN match m ON m.id = a.match_id
+            LEFT JOIN trait_scan t ON t.match_id = a.match_id AND t.analyzed_at = a.analyzed_at
+              AND t.trait_version = ?1
+            WHERE a.state = 'done' AND t.match_id IS NULL
+            ORDER BY COALESCE(m.started_at, 0), m.id
+            """, [.int(Int64(TraitRules.version))]
+        ) { $0.text(0) }
+    }
+
+    /// Replaces the trait rows of a match in one transaction. Writes nothing and returns false if the
+    /// analysis is not the one with `analyzedAt` any more.
+    @discardableResult
+    public func writeTraits(
+        matchId: String, analyzedAt: Int64, version: Int, rows items: [(at: Int64, row: TraitRow)]
+    ) throws -> Bool {
+        try batch {
+            try beforeWrite()
+            guard try screenAnalysis(matchId: matchId)?.analyzedAt == analyzedAt else { return false }
+            let key = [SQLValue.text(matchId)]
+            try run("DELETE FROM trait_reading WHERE match_id = ?1", key)
+            try run("DELETE FROM trait_scan WHERE match_id = ?1", key)
+            try run(
+                "INSERT INTO trait_scan(match_id, analyzed_at, trait_version) VALUES(?1, ?2, ?3)",
+                [.text(matchId), .int(analyzedAt), .int(Int64(version))])
+            for item in items {
+                try run(
+                    "INSERT INTO trait_reading(match_id, at, slot, tier, name, count) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    [.text(matchId), .int(item.at), .int(Int64(item.row.slot)), .text(item.row.tier.rawValue),
+                     .opt(item.row.name), .opt(item.row.count.map { Int64($0) })])
+            }
+            return true
+        }
+    }
+
+    /// The trait rows of a match, only if their scan belongs to the current analysis.
+    public func traits(matchId: String) throws -> [(at: Int64, row: TraitRow)] {
+        try rows(
+            """
+            SELECT r.at, r.slot, r.tier, r.name, r.count FROM trait_reading r
+            JOIN trait_scan t ON t.match_id = r.match_id
+            JOIN screen_analysis a ON a.match_id = r.match_id AND a.analyzed_at = t.analyzed_at
+            WHERE r.match_id = ?1 ORDER BY r.at, r.slot
+            """,
+            [.text(matchId)]
+        ) {
+            (at: $0.int(0), row: TraitRow(
+                slot: Int($0.int(1)), tier: TraitTier(rawValue: $0.text(2)) ?? .covered, name: $0.textOrNil(3),
+                count: $0.intOrNil(4).map { Int($0) }))
         }
     }
 }

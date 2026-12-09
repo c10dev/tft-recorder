@@ -391,6 +391,7 @@ func printRound(_ r: RoundReport, title: String, matchId: String = "") {
 func printScreen(_ screen: RoundScreen, matchId: String) {
     if let a = screen.goldStart, let b = screen.goldEnd { out("  골드: \(a) -> \(b)") }
     if let a = screen.levelStart, let b = screen.levelEnd { out("  레벨: " + (a == b ? "\(b)" : "\(a) -> \(b)")) }
+    for line in TraitRules.describe(screen.traits) { out("  " + line) }
     if screen.newShops > 0 { out("  새로 본 상점: \(screen.newShops)번") }
     if !screen.offers.isEmpty {
         out("  증강 선택지: " + screen.offers.map { $0.joined(separator: " / ") }.joined(separator: " -> "))
@@ -555,11 +556,43 @@ func runAnalyze(_ o: Options) -> Int32 {
         }
         let watchdog = MatchWatchdog(dataDir: o.dataDir)
         var status: Int32 = 0
+        var traitsTried = Set<String>()
+        var traitWork = false
+        /// Reads the traits of a match and prints the result. Returns the outcome.
+        func readTraits(_ id: String, always: Bool) -> TraitOutcome {
+            traitsTried.insert(id)
+            let outcome = analyzer.readTraits(matchId: id) { watchdog.shouldStop }
+            switch outcome {
+            case .read(let frames):
+                traitWork = true
+                if frames > 0 || always { out("시너지 판독: \(id) (\(frames)장)") }
+            case .failed(let message):
+                traitWork = true
+                status = 1
+                out("시너지 판독 실패: \(id) (\(message))")
+            case .locked:
+                traitWork = true
+                status = 1
+                out("다른 프로세스가 같은 판을 판독하고 있습니다: \(id)")
+            case .cancelled:
+                traitWork = true
+                status = 1
+                out("시너지 판독을 멈췄습니다: \(id)")
+            case .notDue: break
+            }
+            return outcome
+        }
         for id in targets {
             out("화면 판독 중: \(id)")
             fflush(stdout)
             let started = Date()
             let outcome = analyzer.analyze(matchId: id) { watchdog.shouldStop }
+            // A cleaned match keeps its planning frames: its traits can still be read from them.
+            if outcome == .alreadyCleaned, explicit != nil, try store.traitsPending().contains(id),
+               case .read = readTraits(id, always: true)
+            {
+                continue
+            }
             for line in AnalysisWorker.describe(id, outcome) { out(line) }
             out(String(format: "걸린 시간: %.1f초", Date().timeIntervalSince(started)))
             switch outcome {
@@ -570,8 +603,10 @@ func runAnalyze(_ o: Options) -> Int32 {
             case .noFrames, .locked, .refused, .cancelled, .failed: status = 1
             }
         }
+        let traitIds = try store.traitsPending().filter { explicit == nil || targets.contains($0) }
+        for id in traitIds where !traitsTried.contains(id) { _ = readTraits(id, always: targets.isEmpty) }
         if explicit == nil {
-            if targets.isEmpty { out("판독할 화면이 없습니다.") }
+            if targets.isEmpty, !traitWork { out("판독할 화면이 없습니다.") }
             // Overdue cleanups, with the same checks as `watch`.
             if !o.keepFrames {
                 for id in try store.cleanupPending() {

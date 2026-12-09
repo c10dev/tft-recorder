@@ -50,11 +50,11 @@ final class MigrationTests: TempDirTestCase {
     func testVersion1UpgradesAndKeepsItsRows() throws {
         try makeVersion1()
         let store = try Store(dataDir: dataDir)
-        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [2])
+        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [3])
         XCTAssertEqual(try store.matchCount(), 1)
         XCTAssertEqual(try store.eventCount(), 1)
         let names = try tableNames(store)
-        for t in ["screen_analysis", "reading", "augment_offer", "augment_pick", "key_frame"] {
+        for t in ["screen_analysis", "reading", "augment_offer", "augment_pick", "key_frame", "trait_scan", "trait_reading"] {
             XCTAssertTrue(names.contains(t), t)
         }
     }
@@ -81,7 +81,7 @@ final class MigrationTests: TempDirTestCase {
         try makeVersion1()
         try Data("keep me".utf8).write(to: URL(fileURLWithPath: backupPath))
         let store = try Store(dataDir: dataDir)
-        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [2])
+        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [3])
         XCTAssertEqual(try String(contentsOfFile: backupPath, encoding: .utf8), "keep me")
     }
 
@@ -113,20 +113,20 @@ final class MigrationTests: TempDirTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath))
     }
 
-    func testFreshDatabaseGoesToVersion2WithoutABackup() throws {
+    func testFreshDatabaseGoesToVersion3WithoutABackup() throws {
         let store = try makeStore()
-        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [2])
+        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [3])
         XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath))
         XCTAssertTrue(try tableNames(store).contains("key_frame"))
     }
 
-    func testOpeningAVersion2DatabaseAgainChangesNothing() throws {
+    func testOpeningAVersion3DatabaseAgainChangesNothing() throws {
         try makeVersion1()
         _ = try Store(dataDir: dataDir)
         try FileManager.default.removeItem(atPath: backupPath)
         let again = try Store(dataDir: dataDir)
         XCTAssertEqual(try again.matchCount(), 1)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath), "no new copy for a version 2 database")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath), "no new copy for a version 3 database")
     }
 
     func testTheOldTablesAreUnchangedByTheUpgrade() throws {
@@ -135,5 +135,78 @@ final class MigrationTests: TempDirTestCase {
         let sql = try store.rows("SELECT sql FROM sqlite_master WHERE name = 'event'") { $0.text(0) }.first ?? ""
         XCTAssertTrue(sql.contains("UNIQUE(match_id, at, kind, subject, actor, detail)"))
         XCTAssertEqual(try store.rows("SELECT subject FROM event") { $0.text(0) }, ["DA_Zoe19"])
+    }
+
+    private var backup2Path: String { dataDir.appendingPathComponent(Store.backupFileName(version: 2)).path }
+
+    /// A version 2 database: a current database with the trait tables removed and one analysis row.
+    private func makeVersion2(extra: String = "") throws {
+        do {
+            let store = try Store(dataDir: dataDir)
+            try store.beginMatch(id: "7", at: 1000)
+            try store.exec("""
+            INSERT INTO screen_analysis(match_id, analyzed_at, reader_version, state, frames, hud_frames, stage_mismatch,
+              verified, match_ended_at, last_frame_at, names_valid) VALUES('7', 5, 3, 'done', 1, 1, 0, 1, 0, 0, 1)
+            """)
+            try store.exec("DROP TABLE trait_scan; DROP TABLE trait_reading; PRAGMA user_version=2")
+            store.closeDatabase()
+        }
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, extra, nil, nil, nil), SQLITE_OK)
+    }
+
+    func testFreshDatabaseHasTheTraitTables() throws {
+        let store = try makeStore()
+        XCTAssertTrue(try tableNames(store).isSuperset(of: ["trait_scan", "trait_reading"]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup2Path))
+    }
+
+    func testVersion1GoesToVersion3WithTheVersion1CopyOnly() throws {
+        try makeVersion1()
+        let store = try Store(dataDir: dataDir)
+        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [3])
+        XCTAssertTrue(try tableNames(store).isSuperset(of: ["screen_analysis", "trait_scan", "trait_reading"]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup2Path))
+    }
+
+    func testVersion2GoesToVersion3WithACopyAndKeepsItsRows() throws {
+        try makeVersion2()
+        let store = try Store(dataDir: dataDir)
+        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [3])
+        XCTAssertEqual(try store.screenAnalysis(matchId: "7")?.analyzedAt, 5)
+        XCTAssertEqual(try store.matchCount(), 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backup2Path))
+        XCTAssertEqual(version(of: backup2Path), 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupPath))
+        var st = stat()
+        XCTAssertEqual(stat(backup2Path, &st), 0)
+        XCTAssertEqual(st.st_mode & 0o777, 0o600)
+    }
+
+    func testAnExistingVersion2CopyIsNotReplaced() throws {
+        try makeVersion2()
+        try Data("keep me".utf8).write(to: URL(fileURLWithPath: backup2Path))
+        _ = try Store(dataDir: dataDir)
+        XCTAssertEqual(try String(contentsOfFile: backup2Path, encoding: .utf8), "keep me")
+    }
+
+    func testAFailedUpgradeFromVersion2LeavesVersion2() throws {
+        try makeVersion2(extra: "CREATE TABLE trait_reading(x INTEGER);")
+        XCTAssertThrowsError(try Store(dataDir: dataDir))
+        XCTAssertEqual(version(of: dbPath), 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backup2Path))
+    }
+
+    func testNoUpgradeFromVersion2WithoutACopy() throws {
+        try makeVersion2()
+        let blocker = URL(fileURLWithPath: backup2Path + ".tmp-\(getpid())")
+        try FileManager.default.createDirectory(at: blocker, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: blocker.appendingPathComponent("file"))
+        XCTAssertThrowsError(try Store(dataDir: dataDir))
+        XCTAssertEqual(version(of: dbPath), 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backup2Path))
     }
 }

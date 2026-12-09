@@ -409,6 +409,47 @@ private final class ResultSlots: @unchecked Sendable {
     var all: [Item?] { lock.lock(); defer { lock.unlock() }; return items }
 }
 
+private final class TraitSlots: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Item?]
+    private var next = 0
+    private var cancelled = false
+
+    enum Item: Sendable {
+        /// The rows of a frame. Nil: the panel is not visible.
+        case read([TraitRow]?)
+        case skipped
+        case failed
+    }
+
+    init(count: Int) { items = Array(repeating: nil, count: count) }
+
+    func take() -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        guard !cancelled, next < items.count else { return nil }
+        next += 1
+        return next - 1
+    }
+
+    func set(_ index: Int, _ item: Item) {
+        lock.lock(); items[index] = item; lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock(); cancelled = true; lock.unlock()
+    }
+
+    var wasCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    var all: [Item?] { lock.lock(); defer { lock.unlock() }; return items }
+}
+
+public enum TraitOutcome: Equatable, Sendable {
+    /// The number of frames with a visible panel.
+    case read(frames: Int)
+    case notDue, locked, cancelled
+    case failed(String)
+}
+
 public enum CleanupOutcome: Equatable, Sendable {
     case cleaned(deleted: Int, kept: Int)
     /// A condition does not hold (yet).
@@ -607,6 +648,88 @@ public final class ScreenAnalyzer {
             deleted: 0, notes: notes))
     }
 
+    // MARK: Traits
+
+    /// Reads the trait panel of the `planning` key frames of a finished analysis. It also works for a
+    /// cleaned match. It deletes no file and changes nothing but the trait rows.
+    public func readTraits(matchId: String, shouldStop: @escaping @Sendable () -> Bool = { false }) -> TraitOutcome {
+        do {
+            return try runTraits(matchId: matchId, shouldStop: shouldStop)
+        } catch {
+            return .failed("\(error)")
+        }
+    }
+
+    private func runTraits(matchId: String, shouldStop: @escaping @Sendable () -> Bool) throws -> TraitOutcome {
+        guard CaptureRules.isSafeMatchId(matchId), try viewable(matchId).ok,
+              let analysis = try store.screenAnalysis(matchId: matchId), analysis.state == "done"
+        else { return .notDue }
+        let dir = CaptureRules.framesDirectory(dataDir: store.dataDir, matchId: matchId)
+        func write(_ rows: [(at: Int64, row: TraitRow)], frames: Int) throws -> TraitOutcome {
+            if shouldStop() { return .cancelled }
+            guard try viewable(matchId).ok,
+                  try store.writeTraits(
+                    matchId: matchId, analyzedAt: analysis.analyzedAt, version: TraitRules.version, rows: rows)
+            else { return .notDue }
+            return .read(frames: frames)
+        }
+        var dirStat = stat()
+        if lstat(dir.path, &dirStat) != 0 {
+            // No folder at all: nothing to read. Write the empty scan, so that it is not tried again.
+            return errno == ENOENT ? try write([], frames: 0) : .notDue
+        }
+        guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { return .notDue }
+
+        let lockFd = open(dir.appendingPathComponent(".lock").path, O_RDWR | O_CREAT, 0o600)
+        guard lockFd >= 0 else { return .failed("잠금 파일을 만들 수 없습니다") }
+        defer { close(lockFd) }
+        if flock(lockFd, LOCK_EX | LOCK_NB) != 0 { return .locked }
+
+        let planning = Set(try store.keyFrames(matchId: matchId).filter { $0.reason == "planning" }.map(\.at))
+        let files = Self.listFrames(in: dir).filter { planning.contains($0.at) }
+        let slots = TraitSlots(count: files.count)
+        let reader = self.reader
+        let urls = files.map(\.url)
+        DispatchQueue.concurrentPerform(iterations: options.concurrency) { _ in
+            while let i = slots.take() {
+                if shouldStop() { slots.cancel(); return }
+                if reader.windowFit(frameAt: urls[i]) == .unsupported {
+                    slots.set(i, .skipped)
+                } else {
+                    // Only a thrown error is a failure. A nil answer is a panel that is not visible.
+                    do {
+                        slots.set(i, .read(try reader.traits(frameAt: urls[i])))
+                    } catch {
+                        slots.set(i, .failed)
+                    }
+                }
+            }
+        }
+        if slots.wasCancelled || shouldStop() { return .cancelled }
+
+        var panels: [(at: Int64, rows: [TraitRow])] = []
+        var visible = 0, failed = 0, tried = 0
+        for (i, item) in slots.all.enumerated() {
+            switch item {
+            case .read(let panel):
+                tried += 1
+                if let panel {
+                    visible += 1
+                    panels.append((files[i].at, panel))
+                }
+            case .failed, .none:
+                tried += 1
+                failed += 1
+            case .skipped: break
+            }
+        }
+        if tried > 0, failed == tried { return .failed("화면 \(tried)장을 모두 읽지 못했습니다") }
+        let settled = TraitRules.settleNames(panels.map(\.rows))
+        var rows: [(at: Int64, row: TraitRow)] = []
+        for (n, panel) in panels.enumerated() { rows += settled[n].map { (panel.at, $0) } }
+        return try write(rows, frames: visible)
+    }
+
     // MARK: Cleanup
 
     /// Deletes the screenshots of an analyzed match that are not key frames.
@@ -795,6 +918,9 @@ public final class AnalysisWorker: @unchecked Sendable {
                     continue
                 }
                 for line in Self.describe(id, outcome) { say(line) }
+                if case .analyzed(let report) = outcome, report.state == "done" {
+                    readTraits(analyzer, id)
+                }
                 finish(id)
                 continue
             }
@@ -826,8 +952,26 @@ public final class AnalysisWorker: @unchecked Sendable {
     private struct FrameSet: Equatable { var lastAt: Int64; var count: Int }
     private var queued: [String: FrameSet] = [:]
 
+    /// Matches whose trait reading failed. They are not tried again in this run.
+    private var traitFailed = Set<String>()
+
+    private func readTraits(_ analyzer: ScreenAnalyzer, _ id: String) {
+        let live = self.live, stop = self.stop
+        switch analyzer.readTraits(matchId: id, shouldStop: { stop.isSet || live.value.matchId != nil }) {
+        case .read(let frames): if frames > 0 { say("시너지 판독: \(id) (\(frames)장)") }
+        case .failed(let message):
+            traitFailed.insert(id)
+            say("시너지 판독 실패: \(id) (\(message))")
+        case .notDue, .locked, .cancelled: break
+        }
+    }
+
     private func sweep(_ analyzer: ScreenAnalyzer, _ store: Store) {
         queueStale(analyzer, store)
+        for id in (try? store.traitsPending()) ?? [] where !traitFailed.contains(id) {
+            if stop.isSet || live.value.matchId != nil { return }
+            readTraits(analyzer, id)
+        }
         guard let ids = try? store.cleanupPending() else { return }
         for id in ids where !stop.isSet {
             if case .cleaned(let deleted, let kept) = analyzer.cleanup(

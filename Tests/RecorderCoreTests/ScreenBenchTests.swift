@@ -340,4 +340,55 @@ final class ScreenBenchTests: XCTestCase {
             XCTAssertEqual(pick?.source, "auto", "pick \(n)")
         }
     }
+
+    /// `TFT_BENCH_TRAITS`: a folder with `frames/<epoch>.heic` and `truth.tsv`
+    /// (`file<TAB>slot<TAB>tier<TAB>name<TAB>count`). Slot 0 only names a frame. Nine covered lines: no panel.
+    func testTraits() throws {
+        guard let path = ProcessInfo.processInfo.environment["TFT_BENCH_TRAITS"], !path.isEmpty else {
+            throw XCTSkip("TFT_BENCH_TRAITS is not set")
+        }
+        let dir = URL(fileURLWithPath: path)
+        var truth: [String: [Int: TraitRow]] = [:]
+        var order: [String] = []
+        for line in try lines(dir.appendingPathComponent("truth.tsv")) {
+            let f = line.components(separatedBy: "\t")
+            guard f.count >= 3, let slot = Int(f[1]) else { continue }
+            if truth[f[0]] == nil { truth[f[0]] = [:]; order.append(f[0]) }
+            if slot == 0 { continue }
+            let name = f.count > 3 && !f[3].isEmpty ? f[3] : nil
+            let count = f.count > 4 ? Int(f[4]) : nil
+            truth[f[0]]?[slot] = TraitRow(slot: slot, tier: TraitTier(rawValue: f[2]) ?? .covered, name: name, count: count)
+        }
+        let reader = HUDReader()
+        var frames = 0, rows = 0, wrong = 0, unread = 0
+        var details: [String] = []
+        let started = Date()
+        for file in order {
+            let want = (1...9).compactMap { truth[file]?[$0] }
+            let hidden = want.count == 9 && want.allSatisfy { $0.tier == .covered }
+            let got = try reader.traits(frameAt: dir.appendingPathComponent("frames").appendingPathComponent(file))
+            frames += 1
+            if hidden {
+                if got != nil { wrong += 1; details.append("\(file): expected no panel") }
+                continue
+            }
+            guard let got else { unread += want.count; details.append("\(file): no panel"); continue }
+            for w in want {
+                rows += 1
+                guard let g = got.first(where: { $0.slot == w.slot }) else {
+                    wrong += 1; details.append("\(file) \(w.slot): missing"); continue
+                }
+                if g == w { continue }
+                if g.tier == w.tier, g.name == nil || g.count == nil { unread += 1; details.append("\(file) unread \(g) want \(w)") }
+                else { wrong += 1; details.append("\(file) wrong \(g) want \(w)") }
+            }
+            for g in got where !want.contains(where: { $0.slot == g.slot }) {
+                wrong += 1; details.append("\(file) \(g.slot): extra \(g)")
+            }
+        }
+        print(String(format: "traits: frames %d lines %d wrong %d unread %d in %.1f s", frames, rows, wrong, unread, Date().timeIntervalSince(started)))
+        for d in details.prefix(20) { print("  \(d)") }
+        XCTAssertEqual(wrong, 0)
+        XCTAssertLessThanOrEqual(Double(unread), Double(max(rows, 1)) * 0.01)
+    }
 }

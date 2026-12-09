@@ -90,6 +90,8 @@ public protocol FrameReader: Sendable {
     func cardVariants(frameAt url: URL, slot: Int) -> [[Float]]?
     /// The newest owned augment icon when `count` icons are shown.
     func ownedIcon(frameAt url: URL, count: Int) -> [Float]?
+    /// The lines of the trait panel. Empty if the panel is there without lines. Nil if the panel is not visible.
+    func traits(frameAt url: URL) throws -> [TraitRow]?
 }
 
 // MARK: - Text cleanup (pure)
@@ -635,6 +637,10 @@ public final class HUDReader: FrameReader {
             }
         }
         return out.map(HUDText.shopName)
+    }
+
+    public func traits(frameAt url: URL) throws -> [TraitRow]? {
+        try TraitReader.read(frameAt: url)
     }
 
     // MARK: Augment pictures
