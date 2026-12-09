@@ -443,6 +443,47 @@ private final class TraitSlots: @unchecked Sendable {
     var all: [Item?] { lock.lock(); defer { lock.unlock() }; return items }
 }
 
+private final class UnitSlots: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Item?]
+    private var next = 0
+    private var cancelled = false
+
+    enum Item: Sendable {
+        /// The bars of a frame. Nil: the board is not visible.
+        case read([UnitBar]?)
+        case skipped
+        case failed
+    }
+
+    init(count: Int) { items = Array(repeating: nil, count: count) }
+
+    func take() -> Int? {
+        lock.lock(); defer { lock.unlock() }
+        guard !cancelled, next < items.count else { return nil }
+        next += 1
+        return next - 1
+    }
+
+    func set(_ index: Int, _ item: Item) {
+        lock.lock(); items[index] = item; lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock(); cancelled = true; lock.unlock()
+    }
+
+    var wasCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    var all: [Item?] { lock.lock(); defer { lock.unlock() }; return items }
+}
+
+public enum PlacementOutcome: Equatable, Sendable {
+    /// The number of frames with a visible board.
+    case read(frames: Int)
+    case notDue, locked, cancelled
+    case failed(String)
+}
+
 public enum TraitOutcome: Equatable, Sendable {
     /// The number of frames with a visible panel.
     case read(frames: Int)
@@ -466,6 +507,8 @@ public final class ScreenAnalyzer {
     public var now: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     /// Writes the result. Tests replace it to make the commit fail.
     var persist: (Store, ScreenResult) throws -> Void = { try $0.writeScreenResult($1) }
+    /// Whether `readPlacement` stores names. Tests switch it on to reach the solver.
+    var storesNames = BoardRules.storesNames
 
     public init(store: Store, reader: FrameReader, options: AnalyzerOptions = AnalyzerOptions()) {
         self.store = store
@@ -730,6 +773,113 @@ public final class ScreenAnalyzer {
         return try write(rows, frames: visible)
     }
 
+    // MARK: Placement
+
+    /// Reads the units of the `planning` key frames of a finished analysis, like `readTraits`: it also works
+    /// for a cleaned match, deletes no file and changes nothing but the placement rows. Names come from the
+    /// snapshot of the round, see `BoardRules.names`.
+    public func readPlacement(matchId: String, shouldStop: @escaping @Sendable () -> Bool = { false }) -> PlacementOutcome {
+        do {
+            return try runPlacement(matchId: matchId, shouldStop: shouldStop)
+        } catch {
+            return .failed("\(error)")
+        }
+    }
+
+    private func runPlacement(matchId: String, shouldStop: @escaping @Sendable () -> Bool) throws -> PlacementOutcome {
+        guard CaptureRules.isSafeMatchId(matchId), try viewable(matchId).ok,
+              let analysis = try store.screenAnalysis(matchId: matchId), analysis.state == "done"
+        else { return .notDue }
+        let dir = CaptureRules.framesDirectory(dataDir: store.dataDir, matchId: matchId)
+        func write(_ rows: [(at: Int64, row: PlacementRow)], frames: Int) throws -> PlacementOutcome {
+            if shouldStop() { return .cancelled }
+            guard try viewable(matchId).ok,
+                  try store.writePlacement(
+                    matchId: matchId, analyzedAt: analysis.analyzedAt, version: BoardRules.version, rows: rows)
+            else { return .notDue }
+            return .read(frames: frames)
+        }
+        var dirStat = stat()
+        if lstat(dir.path, &dirStat) != 0 {
+            // No folder at all: nothing to read. Write the empty scan, so that it is not tried again.
+            return errno == ENOENT ? try write([], frames: 0) : .notDue
+        }
+        guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { return .notDue }
+
+        let lockFd = open(dir.appendingPathComponent(".lock").path, O_RDWR | O_CREAT, 0o600)
+        guard lockFd >= 0 else { return .failed("잠금 파일을 만들 수 없습니다") }
+        defer { close(lockFd) }
+        if flock(lockFd, LOCK_EX | LOCK_NB) != 0 { return .locked }
+
+        let planning = Set(try store.keyFrames(matchId: matchId).filter { $0.reason == "planning" }.map(\.at))
+        let files = Self.listFrames(in: dir).filter { planning.contains($0.at) }
+        let slots = UnitSlots(count: files.count)
+        let reader = self.reader
+        let urls = files.map(\.url)
+        DispatchQueue.concurrentPerform(iterations: options.concurrency) { _ in
+            while let i = slots.take() {
+                if shouldStop() { slots.cancel(); return }
+                if reader.windowFit(frameAt: urls[i]) == .unsupported {
+                    slots.set(i, .skipped)
+                } else {
+                    // Only a thrown error is a failure. A nil answer is a board that is not visible.
+                    do {
+                        slots.set(i, .read(try reader.units(frameAt: urls[i])))
+                    } catch {
+                        slots.set(i, .failed)
+                    }
+                }
+            }
+        }
+        if slots.wasCancelled || shouldStop() { return .cancelled }
+
+        var seen: [(at: Int64, units: [PlacedUnit])] = []
+        var failed = 0, tried = 0
+        for (i, item) in slots.all.enumerated() {
+            switch item {
+            case .read(let bars):
+                tried += 1
+                if let bars { seen.append((files[i].at, BoardRules.place(bars))) }
+            case .failed, .none:
+                tried += 1
+                failed += 1
+            case .skipped: break
+            }
+        }
+        if tried > 0, failed == tried { return .failed("화면 \(tried)장을 모두 읽지 못했습니다") }
+
+        // The board of the round's snapshot for each frame. Without my account there are cells only.
+        var boards: [Int64: [BoardPiece]] = [:]
+        if storesNames, case .found(let me) = try store.findMe() {
+            boards = try store.planningBoards(matchId: matchId, mePUUID: me)
+        }
+        let marks = RoundTimeline(marks: try store.phaseMarks(matchId: matchId)).planningMarks
+        let frames = seen.map { frame -> SolverFrame in
+            let mark = marks.filter { $0 >= frame.at && $0 - frame.at <= ScreenInterpreter.planningKeepMs }.min()
+            let board = mark.flatMap { boards[$0] } ?? []
+            return SolverFrame(units: frame.units.filter { $0.area == .board }, board: board)
+        }
+        if shouldStop() { return .cancelled }
+        let names = storesNames ? BoardRules.names(frames) : frames.map { [UnitName?](repeating: nil, count: $0.units.count) }
+
+        var rows: [(at: Int64, row: PlacementRow)] = []
+        for (n, frame) in seen.enumerated() {
+            var boardIndex = 0
+            for unit in frame.units {
+                var row = PlacementRow(area: unit.area, row: unit.row, col: unit.col)
+                if unit.area == .board {
+                    if let found = names[n][boardIndex] {
+                        row.name = found.name
+                        row.star = found.star
+                    }
+                    boardIndex += 1
+                }
+                rows.append((frame.at, row))
+            }
+        }
+        return try write(rows, frames: seen.count)
+    }
+
     // MARK: Cleanup
 
     /// Deletes the screenshots of an analyzed match that are not key frames.
@@ -920,6 +1070,7 @@ public final class AnalysisWorker: @unchecked Sendable {
                 for line in Self.describe(id, outcome) { say(line) }
                 if case .analyzed(let report) = outcome, report.state == "done" {
                     readTraits(analyzer, id)
+                    readPlacement(analyzer, id)
                 }
                 finish(id)
                 continue
@@ -966,11 +1117,29 @@ public final class AnalysisWorker: @unchecked Sendable {
         }
     }
 
+    /// Matches whose placement reading failed. They are not tried again in this run.
+    private var placementFailed = Set<String>()
+
+    private func readPlacement(_ analyzer: ScreenAnalyzer, _ id: String) {
+        let live = self.live, stop = self.stop
+        switch analyzer.readPlacement(matchId: id, shouldStop: { stop.isSet || live.value.matchId != nil }) {
+        case .read(let frames): if frames > 0 { say("배치 판독: \(id) (\(frames)장)") }
+        case .failed(let message):
+            placementFailed.insert(id)
+            say("배치 판독 실패: \(id) (\(message))")
+        case .notDue, .locked, .cancelled: break
+        }
+    }
+
     private func sweep(_ analyzer: ScreenAnalyzer, _ store: Store) {
         queueStale(analyzer, store)
         for id in (try? store.traitsPending()) ?? [] where !traitFailed.contains(id) {
             if stop.isSet || live.value.matchId != nil { return }
             readTraits(analyzer, id)
+        }
+        for id in (try? store.placementPending()) ?? [] where !placementFailed.contains(id) {
+            if stop.isSet || live.value.matchId != nil { return }
+            readPlacement(analyzer, id)
         }
         guard let ids = try? store.cleanupPending() else { return }
         for id in ids where !stop.isSet {

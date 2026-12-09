@@ -14,6 +14,8 @@ final class FakeReader: FrameReader, @unchecked Sendable {
     private(set) var readCount = 0
     private var traitRows: [String: [TraitRow]?] = [:]
     private(set) var traitCount = 0
+    private var unitBars: [String: [UnitBar]?] = [:]
+    private(set) var unitCount = 0
     var defaultFit: WindowFit = .verified
     var afterEachRead: (() -> Void)?
 
@@ -23,6 +25,8 @@ final class FakeReader: FrameReader, @unchecked Sendable {
     func setIcon(_ file: String, _ v: [Float]) { lock.lock(); icons[file] = v; lock.unlock() }
     /// The answer of `traits`. A nil answer is a panel that is not visible. A file without answer throws.
     func setTraits(_ file: String, _ rows: [TraitRow]?) { lock.lock(); traitRows[file] = .some(rows); lock.unlock() }
+    /// The answer of `units`. A nil answer is a board that is not visible. A file without answer throws.
+    func setUnits(_ file: String, _ bars: [UnitBar]?) { lock.lock(); unitBars[file] = .some(bars); lock.unlock() }
     func setHook(_ file: String, _ hook: @escaping () -> Void) { lock.lock(); hooks[file] = hook; lock.unlock() }
 
     func windowFit(frameAt url: URL) -> WindowFit {
@@ -51,6 +55,17 @@ final class FakeReader: FrameReader, @unchecked Sendable {
     func ownedIcon(frameAt url: URL, count: Int) -> [Float]? {
         lock.lock(); defer { lock.unlock() }
         return icons[url.lastPathComponent]
+    }
+
+    func units(frameAt url: URL) throws -> [UnitBar]? {
+        lock.lock()
+        unitCount += 1
+        let answer = unitBars[url.lastPathComponent]
+        let hook = hooks[url.lastPathComponent]
+        lock.unlock()
+        hook?()
+        guard let answer else { throw FrameReadError("no answer") }
+        return answer
     }
 
     func traits(frameAt url: URL) throws -> [TraitRow]? {

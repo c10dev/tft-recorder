@@ -92,6 +92,9 @@ public protocol FrameReader: Sendable {
     func ownedIcon(frameAt url: URL, count: Int) -> [Float]?
     /// The lines of the trait panel. Empty if the panel is there without lines. Nil if the panel is not visible.
     func traits(frameAt url: URL) throws -> [TraitRow]?
+    /// The health bars of the own units on the board and the bench. Empty if the board is there without
+    /// units. Nil if the board is not visible (another player's board, or a window that was not measured).
+    func units(frameAt url: URL) throws -> [UnitBar]?
 }
 
 // MARK: - Text cleanup (pure)
@@ -641,6 +644,10 @@ public final class HUDReader: FrameReader {
 
     public func traits(frameAt url: URL) throws -> [TraitRow]? {
         try TraitReader.read(frameAt: url)
+    }
+
+    public func units(frameAt url: URL) throws -> [UnitBar]? {
+        try BoardReader.read(frameAt: url)
     }
 
     // MARK: Augment pictures

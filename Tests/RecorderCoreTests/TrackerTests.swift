@@ -163,7 +163,7 @@ final class TrackerTests: TempDirTestCase {
         XCTAssertEqual(st.st_mode & 0o777, 0o700)
         XCTAssertEqual(stat(Store.dbPath(in: dir), &st), 0)
         XCTAssertEqual(st.st_mode & 0o777, 0o600)
-        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [3])
+        XCTAssertEqual(try store.rows("PRAGMA user_version") { $0.int(0) }, [4])
         XCTAssertEqual(try store.rows("PRAGMA foreign_keys") { $0.int(0) }, [1])
         XCTAssertEqual(try store.rows("PRAGMA journal_mode") { $0.text(0) }, ["wal"])
     }

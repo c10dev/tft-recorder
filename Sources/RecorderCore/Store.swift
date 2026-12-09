@@ -88,6 +88,8 @@ public struct RoundScreen: Sendable {
     public var pickNo: Int?
     /// The trait panel of the last planning screenshot of the round.
     public var traits: [TraitRow] = []
+    /// The units of the last planning screenshot of the round.
+    public var placement: [PlacementRow] = []
 }
 
 public struct RoundReport: Sendable {
@@ -226,7 +228,7 @@ public struct ScreenResult: Sendable {
 /// SQLite wrapper. Not thread-safe: use one instance from one thread.
 public final class Store {
     public static let dbFileName = "recorder.sqlite"
-    public static let schemaVersion: Int32 = 3
+    public static let schemaVersion: Int32 = 4
     public static func backupFileName(version: Int32) -> String { "recorder.v\(version).backup.sqlite" }
     public static let backupFileName = backupFileName(version: 1)
     public static let reconnectWaitMs: Int64 = 60 * 60 * 1000
@@ -293,8 +295,8 @@ public final class Store {
             throw StoreError(message: "DB 버전(\(opened))이 이 프로그램보다 새롭습니다.")
         }
         if opened == Store.schemaVersion { return }
-        // A version 1 or 2 database gets a copy before the upgrade. If the copy fails, no upgrade.
-        if opened == 1 || opened == 2 { try backup(version: opened) }
+        // A version 1, 2 or 3 database gets a copy before the upgrade. If the copy fails, no upgrade.
+        if (1...3).contains(opened) { try backup(version: opened) }
         try exec("BEGIN IMMEDIATE")
         do {
             var version = try userVersion()
@@ -341,6 +343,18 @@ public final class Store {
                 PRAGMA user_version=3;
                 """)
                 version = 3
+            }
+            if version == 3 {
+                try exec("""
+                CREATE TABLE placement_scan(match_id TEXT PRIMARY KEY REFERENCES match(id), analyzed_at INTEGER NOT NULL,
+                  placement_version INTEGER NOT NULL);
+                CREATE TABLE placement(match_id TEXT NOT NULL REFERENCES match(id), at INTEGER NOT NULL,
+                  area TEXT NOT NULL CHECK(area IN ('board','bench')), row INTEGER NOT NULL CHECK(row BETWEEN 0 AND 4),
+                  col INTEGER NOT NULL CHECK(col BETWEEN 1 AND 9), name TEXT, star INTEGER,
+                  PRIMARY KEY(match_id, at, area, row, col));
+                PRAGMA user_version=4;
+                """)
+                version = 4
             }
             try exec("COMMIT")
         } catch {
@@ -750,8 +764,9 @@ public final class Store {
             if fresh { newShops[shop.ordinal, default: 0] += 1 }
             previous = names
         }
-        // The traits of a round are those of its last `planning` key frame. No rows there: no trait lines.
+        // The traits and units of a round are those of its last `planning` key frame. No rows there: no lines.
         var traitsByRound: [Int: [TraitRow]] = [:]
+        var placementByRound: [Int: [PlacementRow]] = [:]
         if withReadings {
             var lastPlanning: [Int: Int64] = [:]
             for k in try keyFrames(matchId: matchId) where k.reason == "planning" {
@@ -761,6 +776,10 @@ public final class Store {
             for t in try traits(matchId: matchId) {
                 guard let ordinal = timeline.ordinal(forEventAt: t.at), lastPlanning[ordinal] == t.at else { continue }
                 traitsByRound[ordinal, default: []].append(t.row)
+            }
+            for p in try placements(matchId: matchId) {
+                guard let ordinal = timeline.ordinal(forEventAt: p.at), lastPlanning[ordinal] == p.at else { continue }
+                placementByRound[ordinal, default: []].append(p.row)
             }
         }
         let offerRows = withReadings ? try offers(matchId: matchId) : []
@@ -781,6 +800,7 @@ public final class Store {
             screen.levelEnd = level.end
             screen.newShops = newShops[ordinal] ?? 0
             screen.traits = traitsByRound[ordinal] ?? []
+            screen.placement = placementByRound[ordinal] ?? []
             if timeline.namesValid, let index = AugmentRounds.ordinals.firstIndex(of: ordinal) {
                 let pickNo = index + 1
                 screen.pickNo = pickNo
@@ -929,6 +949,8 @@ extension Store {
             try run("DELETE FROM key_frame WHERE match_id = ?1", key)
             try run("DELETE FROM trait_reading WHERE match_id = ?1", key)
             try run("DELETE FROM trait_scan WHERE match_id = ?1", key)
+            try run("DELETE FROM placement WHERE match_id = ?1", key)
+            try run("DELETE FROM placement_scan WHERE match_id = ?1", key)
             try run("DELETE FROM augment_pick WHERE match_id = ?1 AND source != 'manual'", key)
             let a = result.analysis
             try run(
@@ -1047,5 +1069,97 @@ extension Store {
                 slot: Int($0.int(1)), tier: TraitTier(rawValue: $0.text(2)) ?? .covered, name: $0.textOrNil(3),
                 count: $0.intOrNil(4).map { Int($0) }))
         }
+    }
+}
+
+// MARK: - Placement (schema 4)
+
+/// Removes the `DA_` prefix, a leading `<digits>_` and the trailing set number. Used for display only.
+public func displayName(_ raw: String) -> String {
+    var t = raw
+    if t.hasPrefix("DA_") { t.removeFirst(3) }
+    let digits = t.prefix { $0.isASCII && $0.isNumber }
+    if !digits.isEmpty, t.dropFirst(digits.count).first == "_" { t.removeFirst(digits.count + 1) }
+    while let last = t.last, last.isASCII, last.isNumber { t.removeLast() }
+    return t.isEmpty ? raw : t
+}
+
+extension Store {
+    /// Matches with a finished analysis whose placement scan is missing or stale. Oldest first.
+    public func placementPending() throws -> [String] {
+        try rows(
+            """
+            SELECT a.match_id FROM screen_analysis a JOIN match m ON m.id = a.match_id
+            LEFT JOIN placement_scan t ON t.match_id = a.match_id AND t.analyzed_at = a.analyzed_at
+              AND t.placement_version = ?1
+            WHERE a.state = 'done' AND t.match_id IS NULL
+            ORDER BY COALESCE(m.started_at, 0), m.id
+            """, [.int(Int64(BoardRules.version))]
+        ) { $0.text(0) }
+    }
+
+    /// Replaces the placement rows of a match in one transaction. Writes nothing and returns false if the
+    /// analysis is not the one with `analyzedAt` any more.
+    @discardableResult
+    public func writePlacement(
+        matchId: String, analyzedAt: Int64, version: Int, rows items: [(at: Int64, row: PlacementRow)]
+    ) throws -> Bool {
+        try batch {
+            try beforeWrite()
+            guard try screenAnalysis(matchId: matchId)?.analyzedAt == analyzedAt else { return false }
+            let key = [SQLValue.text(matchId)]
+            try run("DELETE FROM placement WHERE match_id = ?1", key)
+            try run("DELETE FROM placement_scan WHERE match_id = ?1", key)
+            try run(
+                "INSERT INTO placement_scan(match_id, analyzed_at, placement_version) VALUES(?1, ?2, ?3)",
+                [.text(matchId), .int(analyzedAt), .int(Int64(version))])
+            for item in items {
+                try run(
+                    "INSERT INTO placement(match_id, at, area, row, col, name, star) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    [.text(matchId), .int(item.at), .text(item.row.area.rawValue), .int(Int64(item.row.row)),
+                     .int(Int64(item.row.col)), .opt(item.row.name), .opt(item.row.star.map { Int64($0) })])
+            }
+            return true
+        }
+    }
+
+    /// The placement rows of a match, only if their scan belongs to the current analysis.
+    public func placements(matchId: String) throws -> [(at: Int64, row: PlacementRow)] {
+        try rows(
+            """
+            SELECT r.at, r.area, r.row, r.col, r.name, r.star FROM placement r
+            JOIN placement_scan t ON t.match_id = r.match_id
+            JOIN screen_analysis a ON a.match_id = r.match_id AND a.analyzed_at = t.analyzed_at
+            WHERE r.match_id = ?1 ORDER BY r.at, r.area, r.row, r.col
+            """,
+            [.text(matchId)]
+        ) {
+            (at: $0.int(0), row: PlacementRow(
+                area: PlacementArea(rawValue: $0.text(1)) ?? .board, row: Int($0.int(2)), col: Int($0.int(3)),
+                name: $0.textOrNil(4), star: $0.intOrNil(5).map { Int($0) }))
+        }
+    }
+
+    /// My board in the snapshot nearest to the `planning` mark of each combat round, within the snapshot
+    /// window (the rule of `matchReport`). Keyed by the time of the mark. A mark without such a snapshot
+    /// is left out.
+    public func planningBoards(matchId: String, mePUUID: String) throws -> [Int64: [BoardPiece]] {
+        let timeline = RoundTimeline(marks: try phaseMarks(matchId: matchId))
+        let snaps = try rows(
+            "SELECT at, raw_json FROM board_snapshot WHERE match_id = ?1 ORDER BY at, id", [.text(matchId)]
+        ) { ($0.int(0), $0.text(1)) }.compactMap { (at, raw) -> (at: Int64, mine: SnapshotPlayer?)? in
+            guard let parsed = SnapshotParser.parse(Data(raw.utf8)) else { return nil }
+            return (at, parsed.players.first { $0.puuid == mePUUID })
+        }
+        var boards: [Int64: [BoardPiece]] = [:]
+        for round in timeline.rounds where round.kind == .combat {
+            guard let planningAt = round.planningAt else { continue }
+            let near = snaps.filter { abs($0.at - planningAt) <= RoundTimeline.snapshotWindowMs }
+            guard let best = near.min(by: { abs($0.at - planningAt) < abs($1.at - planningAt) }),
+                  let mine = best.mine
+            else { continue }
+            boards[planningAt] = mine.board
+        }
+        return boards
     }
 }

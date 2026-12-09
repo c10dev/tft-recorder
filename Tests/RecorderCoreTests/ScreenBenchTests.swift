@@ -391,4 +391,93 @@ final class ScreenBenchTests: XCTestCase {
         XCTAssertEqual(wrong, 0)
         XCTAssertLessThanOrEqual(Double(unread), Double(max(rows, 1)) * 0.01)
     }
+
+    /// `TFT_BENCH_PLACEMENT`: a folder with `data/` (a database and `frames/`, real data) and `truth.tsv`
+    /// (`match<TAB>at<TAB>area<TAB>row<TAB>col<TAB>name`). A `frame` line only lists a frame. An empty name
+    /// means that no certain name was found. The data is copied to a temporary folder first.
+    func testPlacement() throws {
+        guard let path = ProcessInfo.processInfo.environment["TFT_BENCH_PLACEMENT"], !path.isEmpty else {
+            throw XCTSkip("TFT_BENCH_PLACEMENT is not set")
+        }
+        let dir = URL(fileURLWithPath: path)
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("tftrec-bench-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let data = tmp.appendingPathComponent("data")
+        try fm.copyItem(at: dir.appendingPathComponent("data"), to: data)
+
+        struct Key: Hashable { var match: String; var at: Int64; var area: String; var row: Int; var col: Int }
+        var truth: [Key: String] = [:]
+        var truthFrames = 0
+        for line in try lines(dir.appendingPathComponent("truth.tsv")) {
+            let f = line.components(separatedBy: "\t")
+            guard f.count >= 5, let at = Int64(f[1]) else { continue }
+            if f[2] == "frame" { truthFrames += 1; continue }
+            guard let row = Int(f[3]), let col = Int(f[4]) else { continue }
+            truth[Key(match: f[0], at: at, area: f[2], row: row, col: col)] = f.count > 5 ? f[5] : ""
+        }
+
+        let store = try Store(dataDir: data)
+        defer { store.closeDatabase() }
+        let analyzer = ScreenAnalyzer(store: store, reader: HUDReader(), options: AnalyzerOptions(keepFrames: true))
+        var got: [Key: String?] = [:]
+        var frames = 0
+        let started = Date()
+        for id in try store.placementPending() {
+            guard case .read(let n) = analyzer.readPlacement(matchId: id) else { XCTFail("match not read"); continue }
+            frames += n
+            for p in try store.placements(matchId: id) {
+                got[Key(match: id, at: p.at, area: p.row.area.rawValue, row: p.row.row, col: p.row.col)] = p.row.name
+            }
+        }
+        let seconds = Date().timeIntervalSince(started)
+
+        let missing = truth.keys.filter { got[$0] == nil }
+        let extra = got.keys.filter { truth[$0] == nil }
+        if !BoardRules.storesNames {
+            let named = got.values.filter { $0 != nil }.count
+            print(String(
+                format: "placement: frames %d (truth %d) cells %d (truth %d) missing %d extra %d, names are off: stored names %d, %.1f s",
+                frames, truthFrames, got.count, truth.count, missing.count, extra.count, named, seconds))
+            for key in missing.prefix(10) { print("  missing \(key.at) \(key.area) \(key.row),\(key.col)") }
+            for key in extra.prefix(10) { print("  extra \(key.at) \(key.area) \(key.row),\(key.col)") }
+            XCTAssertEqual(missing.count + extra.count, 0, "cells that differ from the truth")
+            XCTAssertEqual(named, 0, "names are off")
+            return
+        }
+        // The frames of each champion in the truth (only named cells show it).
+        var truthFramesOf: [String: Set<Int64>] = [:]
+        for (key, want) in truth where !want.isEmpty { truthFramesOf["\(key.match)/\(want)", default: []].insert(key.at) }
+        var truthNames = 0, given = 0, differing = 0, extraNames = 0, unsure = 0
+        var details: [String] = []
+        for (key, want) in truth where !want.isEmpty {
+            truthNames += 1
+            guard let value = got[key], let name = value else { continue }
+            if displayRaw(name) == want { given += 1 } else { differing += 1; details.append("\(key.at) \(key.row),\(key.col): \(name) want \(want)") }
+        }
+        for (key, value) in got where truth[key] == "" {
+            guard let name = value else { continue }
+            extraNames += 1
+            if (truthFramesOf["\(key.match)/\(displayRaw(name))"]?.count ?? 0) < 3 {
+                unsure += 1
+                details.append("\(key.at) \(key.row),\(key.col): \(name) given for a champion in fewer than 3 frames")
+            }
+        }
+        let share = truthNames == 0 ? 1 : Double(given) / Double(truthNames)
+        print(String(
+            format: "placement: frames %d (truth %d) cells %d (truth %d) missing %d extra %d, names given %d of %d (%.1f%%) differing %d, names where truth has none %d (of a rare champion %d), %.1f s",
+            frames, truthFrames, got.count, truth.count, missing.count, extra.count, given, truthNames, share * 100,
+            differing, extraNames, unsure, seconds))
+        for key in missing.prefix(10) { print("  missing \(key.at) \(key.area) \(key.row),\(key.col)") }
+        for key in extra.prefix(10) { print("  extra \(key.at) \(key.area) \(key.row),\(key.col)") }
+        for d in details.prefix(10) { print("  name \(d)") }
+        XCTAssertEqual(missing.count + extra.count, 0, "cells that differ from the truth")
+        XCTAssertEqual(differing, 0, "names that differ from the truth")
+        XCTAssertEqual(unsure, 0, "names for champions in fewer than 3 frames")
+        XCTAssertGreaterThanOrEqual(share, 0.90)
+    }
+
+    /// The name of the truth file: the snapshot name without its `DA_` prefix.
+    private func displayRaw(_ name: String) -> String { name.hasPrefix("DA_") ? String(name.dropFirst(3)) : name }
 }

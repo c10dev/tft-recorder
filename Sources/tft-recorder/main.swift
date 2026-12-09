@@ -108,14 +108,6 @@ func duration(_ s: MatchSummary) -> String {
     return "\(seconds / 60)분 \(seconds % 60)초"
 }
 
-/// Removes the `DA_` prefix and the trailing set number. Used for display only.
-func displayName(_ raw: String) -> String {
-    var t = raw
-    if t.hasPrefix("DA_") { t.removeFirst(3) }
-    while let last = t.last, last.isASCII, last.isNumber { t.removeLast() }
-    return t.isEmpty ? raw : t
-}
-
 // MARK: - Store access
 
 func openExistingStore(_ o: Options) throws -> Store? {
@@ -392,6 +384,7 @@ func printScreen(_ screen: RoundScreen, matchId: String) {
     if let a = screen.goldStart, let b = screen.goldEnd { out("  골드: \(a) -> \(b)") }
     if let a = screen.levelStart, let b = screen.levelEnd { out("  레벨: " + (a == b ? "\(b)" : "\(a) -> \(b)")) }
     for line in TraitRules.describe(screen.traits) { out("  " + line) }
+    for line in BoardRules.describe(screen.placement) { out("  " + line) }
     if screen.newShops > 0 { out("  새로 본 상점: \(screen.newShops)번") }
     if !screen.offers.isEmpty {
         out("  증강 선택지: " + screen.offers.map { $0.joined(separator: " / ") }.joined(separator: " -> "))
@@ -557,27 +550,52 @@ func runAnalyze(_ o: Options) -> Int32 {
         let watchdog = MatchWatchdog(dataDir: o.dataDir)
         var status: Int32 = 0
         var traitsTried = Set<String>()
-        var traitWork = false
+        var placementTried = Set<String>()
+        var scanWork = false
         /// Reads the traits of a match and prints the result. Returns the outcome.
         func readTraits(_ id: String, always: Bool) -> TraitOutcome {
             traitsTried.insert(id)
             let outcome = analyzer.readTraits(matchId: id) { watchdog.shouldStop }
             switch outcome {
             case .read(let frames):
-                traitWork = true
+                scanWork = true
                 if frames > 0 || always { out("시너지 판독: \(id) (\(frames)장)") }
             case .failed(let message):
-                traitWork = true
+                scanWork = true
                 status = 1
                 out("시너지 판독 실패: \(id) (\(message))")
             case .locked:
-                traitWork = true
+                scanWork = true
                 status = 1
                 out("다른 프로세스가 같은 판을 판독하고 있습니다: \(id)")
             case .cancelled:
-                traitWork = true
+                scanWork = true
                 status = 1
                 out("시너지 판독을 멈췄습니다: \(id)")
+            case .notDue: break
+            }
+            return outcome
+        }
+        /// Reads the units of a match and prints the result. Returns the outcome.
+        func readPlacement(_ id: String, always: Bool) -> PlacementOutcome {
+            placementTried.insert(id)
+            let outcome = analyzer.readPlacement(matchId: id) { watchdog.shouldStop }
+            switch outcome {
+            case .read(let frames):
+                scanWork = true
+                if frames > 0 || always { out("배치 판독: \(id) (\(frames)장)") }
+            case .failed(let message):
+                scanWork = true
+                status = 1
+                out("배치 판독 실패: \(id) (\(message))")
+            case .locked:
+                scanWork = true
+                status = 1
+                out("다른 프로세스가 같은 판을 판독하고 있습니다: \(id)")
+            case .cancelled:
+                scanWork = true
+                status = 1
+                out("배치 판독을 멈췄습니다: \(id)")
             case .notDue: break
             }
             return outcome
@@ -587,11 +605,14 @@ func runAnalyze(_ o: Options) -> Int32 {
             fflush(stdout)
             let started = Date()
             let outcome = analyzer.analyze(matchId: id) { watchdog.shouldStop }
-            // A cleaned match keeps its planning frames: its traits can still be read from them.
-            if outcome == .alreadyCleaned, explicit != nil, try store.traitsPending().contains(id),
-               case .read = readTraits(id, always: true)
-            {
-                continue
+            // A cleaned match keeps its planning frames: its traits and units can still be read from them.
+            if outcome == .alreadyCleaned, explicit != nil {
+                var readNow = false
+                if try store.traitsPending().contains(id), case .read = readTraits(id, always: true) { readNow = true }
+                if try store.placementPending().contains(id), case .read = readPlacement(id, always: true) {
+                    readNow = true
+                }
+                if readNow { continue }
             }
             for line in AnalysisWorker.describe(id, outcome) { out(line) }
             out(String(format: "걸린 시간: %.1f초", Date().timeIntervalSince(started)))
@@ -605,8 +626,10 @@ func runAnalyze(_ o: Options) -> Int32 {
         }
         let traitIds = try store.traitsPending().filter { explicit == nil || targets.contains($0) }
         for id in traitIds where !traitsTried.contains(id) { _ = readTraits(id, always: targets.isEmpty) }
+        let placementIds = try store.placementPending().filter { explicit == nil || targets.contains($0) }
+        for id in placementIds where !placementTried.contains(id) { _ = readPlacement(id, always: targets.isEmpty) }
         if explicit == nil {
-            if targets.isEmpty, !traitWork { out("판독할 화면이 없습니다.") }
+            if targets.isEmpty, !scanWork { out("판독할 화면이 없습니다.") }
             // Overdue cleanups, with the same checks as `watch`.
             if !o.keepFrames {
                 for id in try store.cleanupPending() {
