@@ -45,11 +45,32 @@ public struct FrameRead: Sendable {
     public var shopArt: [[UInt8]]?
     /// Vision confidence of the three offer names. Empty without an offer.
     public var offerConfidence: [Float]
+    /// True when the offer cards are fading in or out. Their names are often misread then.
+    public var offerFading: Bool
 
-    public init(reading: HUDReading, shopArt: [[UInt8]]? = nil, offerConfidence: [Float] = []) {
+    public init(reading: HUDReading, shopArt: [[UInt8]]? = nil, offerConfidence: [Float] = [], offerFading: Bool = false) {
         self.reading = reading
         self.shopArt = shopArt
         self.offerConfidence = offerConfidence
+        self.offerFading = offerFading
+    }
+}
+
+/// Brightness rule for the offer names. Fading cards have dim text.
+public enum OfferRules {
+    /// The text level of a clear screenshot is 229 or more. A fading one has 217 or less.
+    public static let clearTextLevel = 224
+
+    /// The gray value at the 99.7% position of the sorted pixels: sorted[count * 997 / 1000]. 0 if empty.
+    public static func textLevel(_ pixels: [UInt8]) -> Int {
+        guard !pixels.isEmpty else { return 0 }
+        return Int(pixels.sorted()[pixels.count * 997 / 1000])
+    }
+
+    /// True if the median of the three slot levels is below `clearTextLevel`. False if there are not three.
+    public static func isFading(levels: [Int]) -> Bool {
+        guard levels.count == 3 else { return false }
+        return levels.sorted()[1] < clearTextLevel
     }
 }
 
@@ -410,7 +431,7 @@ enum ImageTools {
 
 /// Reads the HUD with Vision. Needs no state, so one instance can serve many threads.
 public final class HUDReader: FrameReader {
-    public static let readerVersion = 2
+    public static let readerVersion = 3
     public var version: Int { HUDReader.readerVersion }
 
     public init() {}
@@ -487,12 +508,16 @@ public final class HUDReader: FrameReader {
 
         // Augment offer: only with the prompt and at least two card names.
         var confidence: [Float] = []
+        var fading = false
         if let c = ImageTools.crop(image, HUDLayout.offerPick),
            HUDText.hasPickPrompt(try Self.text(c, languages: ["ko-KR", "en-US"]).text)
         {
             var names: [String?] = []
+            var levels: [Int] = []
             for r in HUDLayout.offerNames {
                 if let card = ImageTools.crop(image, r) {
+                    levels.append(OfferRules.textLevel(
+                        ImageTools.gray(card, width: card.width, height: card.height, quality: .none)))
                     let t = try Self.text(card, languages: ["ko-KR", "en-US"])
                     let name = t.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     names.append(name.isEmpty ? nil : name)
@@ -504,11 +529,12 @@ public final class HUDReader: FrameReader {
             }
             if names.compactMap({ $0 }).count >= 2 {
                 reading.augmentOffer = names
+                fading = OfferRules.isFading(levels: levels)
             } else {
                 confidence = []
             }
         }
-        return FrameRead(reading: reading, shopArt: shopArt, offerConfidence: confidence)
+        return FrameRead(reading: reading, shopArt: shopArt, offerConfidence: confidence, offerFading: fading)
     }
 
     // MARK: Vision

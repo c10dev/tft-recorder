@@ -88,11 +88,11 @@ final class AnalyzerTests: TempDirTestCase {
     /// Creates the (empty) file of a screenshot and sets the answer of the fake reader.
     @discardableResult
     func addFrame(_ reader: FakeReader, at: Int64, _ reading: HUDReading = HUDReading(level: 5), art: [[UInt8]]? = nil,
-                  confidence: [Float] = []) throws -> String {
+                  confidence: [Float] = [], fading: Bool = false) throws -> String {
         try FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
         let name = "\(at).heic"
         FileManager.default.createFile(atPath: framesDir.appendingPathComponent(name).path, contents: Data("x".utf8))
-        reader.set(name, FrameRead(reading: reading, shopArt: art, offerConfidence: confidence))
+        reader.set(name, FrameRead(reading: reading, shopArt: art, offerConfidence: confidence, offerFading: fading))
         return name
     }
 
@@ -224,17 +224,19 @@ final class AnalyzerTests: TempDirTestCase {
     /// Offers in round 5: slot 0 shows `slot0` in turn (name, confidence), the other cards stay B and C.
     /// Pictures: card of slot s is `unitVector(s)`; `art` can give a screenshot of slot 0 another picture
     /// (by the index of the reading). `others` gives the names of the other two cards in a screenshot.
+    /// `fading` gives the indexes of the readings whose screenshot shows fading cards.
     /// `nextAfter` is the time from the last offer to the next screenshot. The icon afterwards is card 0.
     func runSlot0(
         _ slot0: [(String, Float)], gap: Int64 = 1000, art: [Int: [[Float]]] = [:], others: [Int: [String?]] = [:],
-        nextAfter: Int64? = 500
+        nextAfter: Int64? = 500, fading: Set<Int> = []
     ) throws -> (picks: [PickRow], offers: [[String]], keys: [KeyFrameRow]) {
         let store = try makeMatch2()
         let reader = FakeReader()
         for (k, row) in slot0.enumerated() {
             let f = try addFrame(
                 reader, at: prep(5, 1000 + Int64(k) * gap),
-                HUDReading(level: 4, augmentOffer: [row.0] + (others[k] ?? ["B", "C"])), confidence: [row.1, 0.9, 0.9])
+                HUDReading(level: 4, augmentOffer: [row.0] + (others[k] ?? ["B", "C"])), confidence: [row.1, 0.9, 0.9],
+                fading: fading.contains(k))
             for slot in 0..<3 { reader.setVariants(f, slot: slot, slot == 0 ? art[k] ?? [unitVector(0)] : [unitVector(slot)]) }
         }
         if let nextAfter {
@@ -257,9 +259,19 @@ final class AnalyzerTests: TempDirTestCase {
         Array(repeating: (name, confidence), count: n)
     }
 
-    /// The last screenshot with the cards shows a wrong name for card A. The picture is the same card.
+    /// The first screenshot is fading in with a wrong text, the last one is fading out with another.
+    func testFadingMisreadsGiveOneOfferAndAnAutoPick() throws {
+        let r = try runSlot0([("간은 도", 0.3)] + repeated("작은 꾸러미", 0.9, 3) + [("허리띠 제작자 !", 0.3)], fading: [0, 4])
+        XCTAssertEqual(r.picks, [PickRow(pickNo: 1, name: "작은 꾸러미", source: "auto", score: 1.0)])
+        XCTAssertEqual(r.offers, [["작은 꾸러미", "B", "C"]])
+        // The same readings on clear screenshots are two more offers and no pick.
+        let clear = try runSlot0([("간은 도", 0.3)] + repeated("작은 꾸러미", 0.9, 3) + [("허리띠 제작자 !", 0.3)])
+        XCTAssertEqual(clear.offers.count, 3)
+        XCTAssertEqual(clear.picks.map(\.source), ["unknown"])
+    }
+
     func testMisreadNameOfAFadingCardDoesNotChangeOffersOrPick() throws {
-        let r = try runSlot0(repeated("작은 꾸러미", 0.9, 3) + [(". 적은 꾸러미", 0.3)])
+        let r = try runSlot0(repeated("작은 꾸러미", 0.9, 3) + [(". 적은 꾸러미", 0.3)], fading: [3])
         XCTAssertEqual(r.picks, [PickRow(pickNo: 1, name: "작은 꾸러미", source: "auto", score: 1.0)])
         XCTAssertEqual(r.offers, [["작은 꾸러미", "B", "C"]])
     }
@@ -289,62 +301,105 @@ final class AnalyzerTests: TempDirTestCase {
         XCTAssertEqual(r.picks.map(\.source), ["unknown"])
     }
 
-    /// Another picture means another card, even when the name looks the same.
-    func testPictureDecidesWhetherANameIsJoined() throws {
+    /// Another picture means another card, even when the fading name looks the same.
+    func testPictureDecidesWhetherAFadingNameIsJoined() throws {
         let rows = repeated("작은 꾸러미", 0.9, 3) + [("적은 꾸러미", 0.3)]
-        let other = try runSlot0(rows, art: [3: [unitVector(5)]])
+        let other = try runSlot0(rows, art: [3: [unitVector(5)]], fading: [3])
         XCTAssertEqual(other.offers.count, 2, "not joined")
         XCTAssertEqual(other.picks.first?.name, "작은 꾸러미")
         XCTAssertEqual(other.picks.first?.source, "auto")
-        let same = try runSlot0(rows)
+        let same = try runSlot0(rows, fading: [3])
         XCTAssertEqual(same.offers.count, 1)
     }
 
-    func testScreenshotsFarApartAreNotJoined() throws {
-        let r = try runSlot0(repeated("작은 꾸러미", 0.9, 3) + [("적은 꾸러미", 0.3)], gap: 1500)
+    func testFadingScreenshotFarFromTheClearOneIsNotJoined() throws {
+        let r = try runSlot0(repeated("작은 꾸러미", 0.9, 3) + [("적은 꾸러미", 0.3)], gap: 1500, fading: [3])
         XCTAssertEqual(r.offers.count, 2)
     }
 
-    /// A corrected screenshot is not a picture candidate: its bad picture changes nothing.
-    func testCorrectedScreenshotIsNotAPictureCandidate() throws {
-        // The first reading is wrong and its picture is bad, except that the middle variant matches.
-        let r = try runSlot0([("적은 꾸러미", 0.3)] + repeated("작은 꾸러미", 0.9, 3),
-                             art: [0: [unitVector(5), unitVector(0), unitVector(5)]])
+    /// A fading screenshot is no picture candidate when a clear one has the same name.
+    func testFadingScreenshotIsNotAPictureCandidateWhenAClearOneExists() throws {
+        // The fading reading has the highest confidence but a bad picture. Its picture is too far
+        // from the earlier clear one to be joined, so it keeps its name.
+        let r = try runSlot0(repeated("작은 꾸러미", 0.5, 2) + [("작은 꾸러미", 0.9)], art: [2: [unitVector(5)]], fading: [2])
         XCTAssertEqual(r.offers, [["작은 꾸러미", "B", "C"]])
         XCTAssertEqual(r.picks, [PickRow(pickNo: 1, name: "작은 꾸러미", source: "auto", score: 1.0)])
+        // Without any clear screenshot of that name the fading one is the candidate.
+        let only = try runSlot0(repeated("작은 꾸러미", 0.9, 2), fading: [0, 1])
+        XCTAssertEqual(only.picks.first?.name, "작은 꾸러미")
     }
 
     /// Every change of the names as read keeps its screenshot, whatever the other slots show.
     func testKeepsTheScreenshotOfEveryReadChange() throws {
-        func kept(_ rows: [(String, Float)], others: [Int: [String?]] = [:]) throws -> [Int64] {
-            try runSlot0(rows, others: others).keys.filter { $0.reason == "offer" }.map { ($0.at - prep(5, 1000)) / 1000 }
+        func kept(_ rows: [(String, Float)], others: [Int: [String?]] = [:], fading: Set<Int> = []) throws -> [Int64] {
+            try runSlot0(rows, others: others, fading: fading).keys.filter { $0.reason == "offer" }.map { ($0.at - prep(5, 1000)) / 1000 }
         }
         let first = [("적은 꾸러미", Float(0.3))] + repeated("작은 꾸러미", 0.9, 3)
-        XCTAssertEqual(try kept(first), [0, 1])
+        XCTAssertEqual(try kept(first, fading: [0]), [0, 1])
         XCTAssertEqual(try kept(repeated("작은 꾸러미", 0.9, 3)), [0])
         // A mark or an unread name in another slot does not lose the first readable screenshot.
         let marked: [String?] = ["B", ". C"], unread: [String?] = ["B", nil]
-        XCTAssertEqual(try kept(first, others: [0: marked, 1: marked, 2: marked, 3: marked]), [0, 1])
-        XCTAssertEqual(try kept(first, others: [0: unread, 1: unread, 2: unread, 3: unread]), [0, 1])
-        XCTAssertEqual(try kept(first, others: [1: marked, 2: [". B", "C"]]), [0, 1, 2, 3])
+        XCTAssertEqual(try kept(first, others: [0: marked, 1: marked, 2: marked, 3: marked], fading: [0]), [0, 1])
+        XCTAssertEqual(try kept(first, others: [0: unread, 1: unread, 2: unread, 3: unread], fading: [0]), [0, 1])
+        XCTAssertEqual(try kept(first, others: [1: marked, 2: [". B", "C"]], fading: [0]), [0, 1, 2, 3])
         // The screenshot of a corrected last reading stays as evidence.
-        XCTAssertEqual(try kept(repeated("작은 꾸러미", 0.9, 3) + [("적은 꾸러미", 0.3)]), [0, 3])
+        XCTAssertEqual(try kept(repeated("작은 꾸러미", 0.9, 3) + [("적은 꾸러미", 0.3)], fading: [3]), [0, 3])
     }
 
-    /// Nothing shows how long the last card was visible when the next screenshot is late.
-    func testLastReadingBeforeACaptureGapIsNotJoined() throws {
+    /// A clear last reading is never joined, also when no screenshot follows it.
+    func testClearLastReadingBeforeACaptureGapIsNotJoined() throws {
         let rows = repeated("전사 수습생", 1, 2) + [("탱커 수습생", Float(0.5))]
         let r = try runSlot0(rows, nextAfter: nil)
         XCTAssertEqual(r.offers.count, 2)
         XCTAssertEqual(r.picks.map(\.source), ["unknown"])
-        XCTAssertEqual(try runSlot0(rows, nextAfter: 1001).offers.count, 2)
-        XCTAssertEqual(try runSlot0(rows, nextAfter: 1000).offers.count, 1)
     }
 
-    func testTwoMisreadScreenshotsAtTheStartAreNotJoined() throws {
-        let r = try runSlot0(repeated("적은 꾸러미", 0.3, 2) + repeated("작은 꾸러미", 0.9, 3), gap: 500)
+    /// A fading reading is fixed or dropped whether or not a screenshot follows it.
+    func testFadingLastReadingNeedsNoNextScreenshot() throws {
+        let rows = repeated("전사 수습생", 1, 2) + [("탱커 수습생", Float(0.5))]
+        XCTAssertEqual(try runSlot0(rows, nextAfter: nil, fading: [2]).offers.count, 1)
+        XCTAssertEqual(try runSlot0(rows, gap: 1001, nextAfter: nil, fading: [2]).offers.count, 2)
+    }
+
+    /// A reroll and a quick pick: only a fading screenshot shows the new card. Its name is not reliable.
+    func testNameFromFadingScreenshotsOnlyIsNoAutoPick() throws {
+        let rows = repeated("작은 꾸러미", 0.9, 2) + [("허리띠 제작자 !", Float(0.5))]
+        let old = [unitVector(5)]
+        let r = try runSlot0(rows, gap: 500, art: [0: old, 1: old], fading: [2])
         XCTAssertEqual(r.offers.count, 2)
-        XCTAssertEqual(r.picks.map(\.source), ["unknown"])
+        XCTAssertEqual(r.picks, [PickRow(pickNo: 1, name: nil, source: "unknown", score: nil)])
+        // The clear name was dropped with the appearing card, and only a fading misread is left.
+        let lost = try runSlot0(
+            [("금빛 운명+", 1), (" ", 0), ("금가 은명+", 0.3)], gap: 500, fading: [0, 2])
+        XCTAssertEqual(lost.picks.map(\.source), ["unknown"])
+    }
+
+    /// Tiers share the picture. A fading "II" after a clear name without it can be a reroll.
+    func testFadingHigherTierIsNotJoined() throws {
+        for (a, b) in [("유리 대포", "유리 대포 II"), ("영웅 꾸러미+", "영웅 꾸러미++")] {
+            let r = try runSlot0(repeated(a, 1, 2) + [(b, 1)], gap: 500, fading: [2])
+            XCTAssertEqual(r.offers.map { $0[0] }, [a, b])
+            XCTAssertEqual(r.picks.map(\.source), ["unknown"])
+        }
+        // A lost stroke is a misread of the same card.
+        let r = try runSlot0(repeated("유리 대포 II", 1, 2) + [("유리 대포 I", 0.3)], gap: 500, fading: [2])
+        XCTAssertEqual(r.picks.first?.name, "유리 대포 II")
+    }
+
+    /// If every screenshot counts as fading (an unmeasured window size), no offer and no pick is lost.
+    func testAllFadingScreenshotsKeepTheirNames() throws {
+        let old = [unitVector(5)]
+        let r = try runSlot0(
+            repeated("작은 꾸러미", 0.9, 2) + repeated("절정", 0.9, 2), gap: 500, art: [0: old, 1: old], fading: [0, 1, 2, 3])
+        XCTAssertEqual(r.offers.map { $0[0] }, ["작은 꾸러미", "절정"])
+        XCTAssertEqual(r.picks.first?.name, "절정")
+        XCTAssertEqual(r.picks.first?.source, "auto")
+    }
+
+    func testTwoFadingScreenshotsAtTheStartAreDropped() throws {
+        let r = try runSlot0(repeated("적은 꾸러미", 0.3, 2) + repeated("작은 꾸러미", 0.9, 3), gap: 500, fading: [0, 1])
+        XCTAssertEqual(r.offers, [["작은 꾸러미", "B", "C"]])
+        XCTAssertEqual(r.picks.map(\.source), ["auto"])
     }
 
     func testUnclearIconGivesAnUnknownPick() throws {

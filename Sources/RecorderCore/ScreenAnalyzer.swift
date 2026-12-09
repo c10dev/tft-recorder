@@ -249,13 +249,15 @@ public enum ScreenInterpreter {
             // Names are settled per slot first: a card that fades in or out is often misread.
             var fixed: [[Int: AugmentNames.Fixed]] = [[:], [:], [:]]
             let offerFrames = inWindow.indices.filter { inWindow[$0].reading.augmentOffer != nil }
-            let firstOffer = offerFrames.first ?? -1, lastOffer = offerFrames.last ?? -1
+            let clearFrames = offerFrames.filter { !inWindow[$0].frame.read.offerFading }
+                .map { (frame: $0, at: inWindow[$0].frame.at) }
             for slot in 0..<3 {
                 var seen: [AugmentNames.Seen] = []
                 for (i, f) in inWindow.enumerated() {
                     guard let name = f.reading.augmentOffer?[slot] else { continue }
                     let c = slot < f.frame.read.offerConfidence.count ? f.frame.read.offerConfidence[slot] : 0
-                    seen.append(AugmentNames.Seen(frame: i, name: name, confidence: c))
+                    seen.append(AugmentNames.Seen(
+                        frame: i, at: f.frame.at, name: name, confidence: c, fading: f.frame.read.offerFading))
                 }
                 var variantCache: [Int: [[Float]]?] = [:]
                 func variants(_ i: Int) -> [[Float]]? {
@@ -264,18 +266,7 @@ public enum ScreenInterpreter {
                     variantCache[i] = .some(v)
                     return v
                 }
-                // The last offer screenshot also needs a close next screenshot: in a longer gap the
-                // card could be a real reroll that stayed visible.
-                let close: (Int, Int) -> Bool = { a, b in
-                    func near(_ x: Int, _ y: Int) -> Bool {
-                        abs(inWindow[x].frame.at - inWindow[y].frame.at) <= AugmentNames.maxGapMs
-                    }
-                    if a == lastOffer, a + 1 >= inWindow.count || !near(a, a + 1) { return false }
-                    return near(a, b)
-                }
-                let settled = AugmentNames.settle(
-                    seen, firstOffer: firstOffer, lastOffer: lastOffer, closeInTime: close
-                ) { a, b in
+                let settled = AugmentNames.settle(seen, clearFrames: clearFrames) { a, b in
                     guard let va = variants(a), let vb = variants(b), !va.isEmpty, !vb.isEmpty else { return false }
                     let score = max(
                         AugmentMatcher.bestScore(icon: va[va.count / 2], variants: vb),
@@ -288,7 +279,8 @@ public enum ScreenInterpreter {
             // The offers in the order they were seen. A card that is not read keeps its old name.
             var current: [String?] = [nil, nil, nil]
             var lastOfferAt: Int64?
-            var best: [String: (confidence: Float, frame: ReadFrame, slot: Int)] = [:]
+            // The card picture comes from a clear screenshot when there is one, else from a fading one.
+            var best: [String: (fading: Bool, confidence: Float, frame: ReadFrame, slot: Int)] = [:]
             // Every change of the names as they were read keeps its screenshot, also when the settled
             // offer stays the same: the first readable screenshot and the evidence of a fix survive cleanup.
             var currentRead: [String?] = [nil, nil, nil]
@@ -306,7 +298,12 @@ public enum ScreenInterpreter {
                     let name = settled.name
                     merged[slot] = name
                     let c = slot < f.frame.read.offerConfidence.count ? f.frame.read.offerConfidence[slot] : 0
-                    if !settled.corrected, best[name].map({ c > $0.confidence }) ?? true { best[name] = (c, f.frame, slot) }
+                    let fading = f.frame.read.offerFading
+                    if !settled.corrected,
+                       best[name].map({ $0.fading != fading ? $0.fading : c > $0.confidence }) ?? true
+                    {
+                        best[name] = (fading, c, f.frame, slot)
+                    }
                 }
                 if merged != current {
                     current = merged
@@ -339,7 +336,11 @@ public enum ScreenInterpreter {
                 decisions.append(decision)
                 scored.append((f.frame.at, decision))
             }
-            switch AugmentMatcher.combine(decisions) {
+            var verdict = AugmentMatcher.combine(decisions)
+            // A name that only fading screenshots show can be a misread. Without any clear offer
+            // screenshot the flag says nothing about the names.
+            if case .auto(let name, _) = verdict, best[name]?.fading == true, !clearFrames.isEmpty { verdict = .unknown }
+            switch verdict {
             case .auto(let name, let score):
                 out.picks.append(PickRow(pickNo: pickNo, name: name, source: "auto", score: score))
                 if let at = scored.max(by: { $0.decision.score < $1.decision.score })?.at {

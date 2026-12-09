@@ -253,6 +253,8 @@ final class ScreenBenchTests: XCTestCase {
         }
         let store = try Store(dataDir: tmp)
         if dropPicks { try store.run("DELETE FROM augment_pick WHERE match_id = ?1", [.text(matchId)]) }
+        // A copy of a cleaned match has an old analysis row that refuses a new read.
+        try store.run("DELETE FROM screen_analysis WHERE match_id = ?1", [.text(matchId)])
         let analyzer = ScreenAnalyzer(store: store, reader: HUDReader(), options: AnalyzerOptions(keepFrames: true))
         let started = Date()
         let outcome = analyzer.analyze(matchId: matchId)

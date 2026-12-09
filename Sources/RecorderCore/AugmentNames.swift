@@ -1,12 +1,12 @@
 import Foundation
 
-/// Rules for the augment names that the reader gives. Cards that appear or fade out are read badly
-/// for a few screenshots. These rules join such readings to the card that stays, and only when
-/// everything agrees: a wrong name is worse than a missing one. Pure functions.
+/// Rules for the augment names that the reader gives. Cards that appear or fade out are read badly.
+/// Only the readings of fading screenshots change: a clear reading is never joined to another name.
+/// Pure functions.
 public enum AugmentNames {
     /// Two card pictures with at least this correlation show the same card.
     public static let sameCardScore = 0.82
-    /// A misread screenshot and the screenshot of its neighbor must be at most this far apart.
+    /// A fading screenshot and the clear screenshot that fixes or drops it must be at most this far apart.
     public static let maxGapMs: Int64 = 1000
 
     private static let leadingMarks: Set<Character> = [".", ",", "·", "•", "-", "'", "\"", "`"]
@@ -40,24 +40,25 @@ public enum AugmentNames {
         String(name.filter { !$0.isWhitespace })
     }
 
-    /// True if `a` is a misread of `b`: other key, the same characters that are not Hangul (digits,
-    /// numerals, "+", marks) in the same order, the same length, and an edit distance of at most 2
-    /// and at most half of the length.
-    public static func looksMisread(_ a: String, as b: String) -> Bool {
+    /// True if `a` is `b` with a tier mark added: "대포" -> "대포 II", "꾸러미+" -> "꾸러미++". Tiers share
+    /// the picture, and fading does not add a clean mark, so `a` can be another card.
+    public static func addsTier(_ a: String, to b: String) -> Bool {
         let x = key(a), y = key(b)
-        guard x != y, x.count == y.count, x.filter({ !isHangul($0) }) == y.filter({ !isHangul($0) }) else { return false }
-        let distance = HUDText.editDistance(x, y)
-        return distance <= 2 && Double(distance) <= Double(x.count) / 2
+        return x.count > y.count && x.hasPrefix(y) && x.dropFirst(y.count).allSatisfy { "IVX+".contains($0) }
     }
 
     public struct Seen: Equatable, Sendable {
         public var frame: Int
+        public var at: Int64
         public var name: String
         public var confidence: Float
-        public init(frame: Int, name: String, confidence: Float) {
+        public var fading: Bool
+        public init(frame: Int, at: Int64, name: String, confidence: Float, fading: Bool) {
             self.frame = frame
+            self.at = at
             self.name = name
             self.confidence = confidence
+            self.fading = fading
         }
     }
 
@@ -72,91 +73,63 @@ public enum AugmentNames {
         }
     }
 
-    private struct Item {
-        var frame: Int
-        var key: String
-        var confidence: Float
-    }
-
-    private struct Group {
-        var key: String
-        var items: [Item]
-        var spelling = ""
-        var count: Int { items.count }
-        var best: Float { items.map(\.confidence).max() ?? 0 }
-    }
-
-    /// Fixes the readings of one slot. `seen` is in time order. `firstOffer` and `lastOffer` are the
-    /// first and last screenshot of the preparation that show the cards (any slot). A reading takes
-    /// the name of its neighbor only when it is the only reading of its name, at the first or last
-    /// offer screenshot, with low confidence, and the neighbor has more readings and higher confidence,
-    /// the names look alike, the screenshots are close in time and the card pictures match.
-    /// `closeInTime` and `sameCard` take two frame numbers, the possible misread first.
+    /// Settles the readings of one slot. `seen` is in time order. `clearFrames` are all clear offer
+    /// screenshots (any slot) in time order. Only fading readings change:
+    /// 1. A clear offer screenshot follows within `maxGapMs`: the card is appearing. Drop the reading.
+    /// 2. Else, the nearest earlier clear reading of this slot within `maxGapMs` has the same card
+    ///    picture: the card is fading out. Take its name and set `corrected`, except when the reading
+    ///    adds a tier mark to that name.
+    /// 3. Else keep the name.
+    /// One spelling per key. Clear readings vote first. Fading readings vote only for a key without clear ones.
+    /// `sameCard` takes two frame numbers, the fading one first.
     public static func settle(
-        _ seen: [Seen], firstOffer: Int, lastOffer: Int,
-        closeInTime: (Int, Int) -> Bool, sameCard: (Int, Int) -> Bool
+        _ seen: [Seen], clearFrames: [(frame: Int, at: Int64)], sameCard: (Int, Int) -> Bool
     ) -> [Fixed] {
-        // Clean names, drop unread ones, join runs with the same key.
-        var items: [Item] = []
-        var names: [String] = []
+        struct Reading {
+            var seen: Seen
+            var name: String
+        }
+        var readings: [Reading] = []
         for s in seen {
             guard let name = clean(s.name), !key(name).isEmpty else { continue }
-            items.append(Item(frame: s.frame, key: key(name), confidence: s.confidence))
-            names.append(name)
-        }
-        var groups: [Group] = []
-        for item in items {
-            if groups.last?.key == item.key {
-                groups[groups.count - 1].items.append(item)
-            } else {
-                groups.append(Group(key: item.key, items: [item]))
-            }
+            readings.append(Reading(seen: s, name: name))
         }
 
         // One spelling per key: most seen, then highest confidence, then first seen.
         var spellings: [String: String] = [:]
-        var stats: [String: [String: (count: Int, confidence: Float, first: Int)]] = [:]
-        for (i, item) in items.enumerated() {
-            var entry = stats[item.key, default: [:]][names[i]] ?? (0, 0, i)
-            entry.count += 1
-            entry.confidence = max(entry.confidence, item.confidence)
-            stats[item.key, default: [:]][names[i]] = entry
-        }
-        for (key, byName) in stats {
-            let ranked = byName.sorted {
-                if $0.value.count != $1.value.count { return $0.value.count > $1.value.count }
-                if $0.value.confidence != $1.value.confidence { return $0.value.confidence > $1.value.confidence }
-                return $0.value.first < $1.value.first
+        for fading in [false, true] {
+            var stats: [String: [String: (count: Int, confidence: Float, first: Int)]] = [:]
+            for (i, r) in readings.enumerated() where r.seen.fading == fading {
+                let k = key(r.name)
+                if fading, spellings[k] != nil { continue }
+                var entry = stats[k, default: [:]][r.name] ?? (0, 0, i)
+                entry.count += 1
+                entry.confidence = max(entry.confidence, r.seen.confidence)
+                stats[k, default: [:]][r.name] = entry
             }
-            spellings[key] = ranked[0].key
-        }
-        for g in groups.indices { groups[g].spelling = spellings[groups[g].key] ?? "" }
-
-        // A single low-confidence reading at an edge takes the name of the group next to it.
-        var target: [Int: Int] = [:]
-        for m in groups.indices where groups[m].count == 1 && groups[m].best <= 0.5 {
-            let frame = groups[m].items[0].frame
-            var neighbors: [Int] = []
-            if frame == firstOffer, m + 1 < groups.count { neighbors.append(m + 1) }
-            if frame == lastOffer, m >= 1 { neighbors.append(m - 1) }
-            for n in neighbors {
-                guard groups[n].count >= 2, groups[n].best > groups[m].best,
-                      looksMisread(groups[m].spelling, as: groups[n].spelling)
-                else { continue }
-                let near = n < m ? groups[n].items[groups[n].count - 1].frame : groups[n].items[0].frame
-                if closeInTime(frame, near), sameCard(frame, near) {
-                    target[m] = n
-                    break
+            for (k, byName) in stats {
+                let ranked = byName.sorted {
+                    if $0.value.count != $1.value.count { return $0.value.count > $1.value.count }
+                    if $0.value.confidence != $1.value.confidence { return $0.value.confidence > $1.value.confidence }
+                    return $0.value.first < $1.value.first
                 }
+                spellings[k] = ranked[0].key
             }
         }
 
         var out: [Fixed] = []
-        for (g, group) in groups.enumerated() {
-            let fixed = target[g].map { groups[$0].spelling }
-            let name = fixed ?? group.spelling
-            for item in group.items {
-                out.append(Fixed(frame: item.frame, name: name, corrected: fixed != nil))
+        for (i, r) in readings.enumerated() {
+            let own = spellings[key(r.name)] ?? r.name
+            guard r.seen.fading else {
+                out.append(Fixed(frame: r.seen.frame, name: own, corrected: false))
+                continue
+            }
+            if clearFrames.contains(where: { $0.at > r.seen.at && $0.at - r.seen.at <= maxGapMs }) { continue }
+            let earlier = readings[..<i].last { !$0.seen.fading && r.seen.at - $0.seen.at <= maxGapMs && $0.seen.at <= r.seen.at }
+            if let earlier, !addsTier(r.name, to: earlier.name), sameCard(r.seen.frame, earlier.seen.frame) {
+                out.append(Fixed(frame: r.seen.frame, name: spellings[key(earlier.name)] ?? earlier.name, corrected: true))
+            } else {
+                out.append(Fixed(frame: r.seen.frame, name: own, corrected: false))
             }
         }
         return out
