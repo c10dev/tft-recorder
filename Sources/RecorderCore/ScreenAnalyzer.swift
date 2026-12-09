@@ -507,7 +507,7 @@ public final class ScreenAnalyzer {
     public var now: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     /// Writes the result. Tests replace it to make the commit fail.
     var persist: (Store, ScreenResult) throws -> Void = { try $0.writeScreenResult($1) }
-    /// Whether `readPlacement` stores names. Tests switch it on to reach the solver.
+    /// Whether `readPlacement` stores names. Tests switch it off to check the cells-only path.
     var storesNames = BoardRules.storesNames
 
     public init(store: Store, reader: FrameReader, options: AnalyzerOptions = AnalyzerOptions()) {

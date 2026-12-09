@@ -87,11 +87,11 @@ public struct SolverFrame: Sendable {
 
 public enum BoardRules {
     /// Version of the placement rules. A change makes the stored placements stale.
-    public static let version = 1
+    /// Version 2 adds the names. Placements of version 1 (cells only) are read again.
+    public static let version = 2
 
-    /// Whether `readPlacement` stores champion names. Off: the names were not reliable on new matches, so
-    /// only the taken cells are stored. The solver stays, and a test calls it directly.
-    public static let storesNames = false
+    /// Whether `readPlacement` stores champion names. Off: only the taken cells are stored.
+    public static let storesNames = true
 
     // MARK: Cells
 

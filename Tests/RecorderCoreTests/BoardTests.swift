@@ -378,15 +378,13 @@ extension AnalyzerTests {
             reader.setUnits("\(times[2]).heic", twoUnits((4, 5), (2, 6)))
             reader.setUnits("\(times[3]).heic", twoUnits((2, 2), (4, 4)))
         }
-        // The solver is tested through this switch. The default is tested on its own.
-        a.storesNames = true
         return (store, reader, a, times)
     }
 
-    func testReadPlacementStoresNoNamesByDefault() throws {
-        XCTAssertFalse(BoardRules.storesNames)
+    func testReadPlacementWithNamesOffStoresNoNameAndNoStar() throws {
+        XCTAssertTrue(BoardRules.storesNames, "names are on by default")
         let (store, _, a, _) = try placementMatch()
-        a.storesNames = BoardRules.storesNames
+        a.storesNames = false
         XCTAssertEqual(a.readPlacement(matchId: matchId), .read(frames: 4))
         let rows = try store.placements(matchId: matchId)
         XCTAssertEqual(rows.count, 9)
@@ -511,11 +509,21 @@ extension AnalyzerTests {
         XCTAssertFalse(try store.writePlacement(matchId: matchId, analyzedAt: analyzedAt - 1, version: 1, rows: rows))
         XCTAssertEqual(try store.placements(matchId: matchId).count, 0)
         XCTAssertEqual(try store.placementPending(), [matchId])
-        XCTAssertTrue(try store.writePlacement(matchId: matchId, analyzedAt: analyzedAt, version: 1, rows: rows))
+        XCTAssertTrue(try store.writePlacement(matchId: matchId, analyzedAt: analyzedAt, version: BoardRules.version, rows: rows))
         XCTAssertEqual(try store.placementPending(), [])
         // An older version of the rules is stale.
         XCTAssertTrue(try store.writePlacement(matchId: matchId, analyzedAt: analyzedAt, version: 0, rows: []))
         XCTAssertEqual(try store.placementPending(), [matchId])
+    }
+
+    func testAScanOfVersion1IsPending() throws {
+        let (store, _, _, times) = try placementMatch()
+        let analyzedAt = try XCTUnwrap(try store.screenAnalysis(matchId: matchId)).analyzedAt
+        // Version 1 stored cells only.
+        let rows = [(at: times[0], row: PlacementRow(area: .board, row: 1, col: 1))]
+        XCTAssertTrue(try store.writePlacement(matchId: matchId, analyzedAt: analyzedAt, version: 1, rows: rows))
+        XCTAssertEqual(try store.placementPending(), [matchId])
+        XCTAssertEqual(BoardRules.version, 2)
     }
 
     func testMatchReportPutsTheLastPlacementOfARoundInThatRound() throws {
